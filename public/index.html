@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Local AI Agent Sanctuary</title>
+  <!-- Outfit & Fira Code Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="glow-container">
+    <div class="glow-orb orb-1"></div>
+    <div class="glow-orb orb-2"></div>
+  </div>
+
+  <div class="app-container">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span class="logo-icon">⚡</span>
+        <h2>AI Agent</h2>
+      </div>
+      <div class="sidebar-content">
+        <div class="model-info">
+          <div class="model-badge">Active Engine</div>
+          <h3 id="active-model-name">Detecting model...</h3>
+          <p class="model-desc">Local foundation model with native tool-calling and multimodal vision capabilities.</p>
+          
+          <div class="model-select-wrapper" style="margin-top: 10px; margin-bottom: 12px;">
+            <label for="model-selector" style="font-size: 0.72rem; color: #a1a1aa; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 600; display: block; margin-bottom: 6px;">Hot-Swap Model</label>
+            <select id="model-selector" class="model-select-dropdown">
+              <option value="">Scanning models...</option>
+            </select>
+          </div>
+
+          <div class="status-indicator">
+            <span class="pulse-dot"></span>
+            <span class="status-text" id="engine-status">Inference Ready</span>
+          </div>
+          <div class="memory-badge" id="memory-status" style="margin-top: 10px; font-size: 0.8rem; color: #a1a1aa; display: flex; align-items: center; gap: 6px;">
+            <span>🧠</span> <span id="memory-status-text">Memory: 0 edits, 0 obs</span>
+          </div>
+        </div>
+
+        <!-- Tiered Memory & LoRA Distillation -->
+        <div class="memory-tiers-card">
+          <div class="tiers-header">
+            <span class="tiers-title">🧊 Tiered Memory & LoRA</span>
+            <button id="compact-trigger-btn" class="compact-trigger-btn" title="Run Smart Compaction">⚡ Compact</button>
+          </div>
+          
+          <div class="branch-select-wrapper">
+            <label for="branch-selector">Contextual Branch</label>
+            <select id="branch-selector" class="branch-select-dropdown">
+              <option value="general_heuristics">general_heuristics</option>
+            </select>
+          </div>
+
+          <div class="tier-stat-row">
+            <span class="tier-label">🔥 Hot (Active):</span>
+            <span class="tier-val" id="tier-hot-val">0 ops</span>
+          </div>
+          <div class="tier-stat-row">
+            <span class="tier-label">☕ Warm (Compacted):</span>
+            <span class="tier-val" id="tier-warm-val">0 summaries</span>
+          </div>
+          <div class="tier-stat-row">
+            <span class="tier-label">❄️ Cold (LoRA Steps):</span>
+            <span class="tier-val" id="tier-cold-val">0 steps</span>
+          </div>
+          <div class="tier-stat-row" style="font-size: 0.72rem; color: #818cf8; margin-top: 4px;">
+            <span class="tier-label">🔗 Action Chain:</span>
+            <span class="tier-val" id="tier-chain-val">idle</span>
+          </div>
+        </div>
+
+        <div class="history-section">
+          <h4>Active Native Tools</h4>
+          <div class="tools-sidebar-list" id="tools-list">
+            <span class="tool-tag">📁 list_dir</span>
+            <span class="tool-tag">📄 view_file</span>
+            <span class="tool-tag">🔍 grep_search</span>
+            <span class="tool-tag">✏️ replace_file</span>
+            <span class="tool-tag">💾 write_file</span>
+            <span class="tool-tag">💻 run_command</span>
+            <span class="tool-tag">🎨 generate_image</span>
+            <span class="tool-tag">🌳 ide_symbols</span>
+            <span class="tool-tag">🔗 ide_references</span>
+            <span class="tool-tag">🪟 ide_context</span>
+            <span class="tool-tag">📝 ide_diff</span>
+            <span class="tool-tag">🔬 ide_lint</span>
+            <span class="tool-tag">🔨 ide_build</span>
+            <span class="tool-tag">🧠 retrieve_memory</span>
+            <span class="tool-tag" style="border-color: #818cf8; color: #c7d2fe;">🧹 compact_context</span>
+            <span class="tool-tag" style="border-color: #818cf8; color: #c7d2fe;">👷 delegate_subagent</span>
+            <span class="tool-tag" style="border-color: #818cf8; color: #c7d2fe;">🌿 switch_branch</span>
+          </div>
+        </div>
+      </div>
+      <div class="sidebar-footer">
+        <button id="compact-btn-footer" class="btn btn-primary" style="margin-bottom: 8px;">⚡ Smart Compact Now</button>
+        <button id="clear-chat-btn" class="btn btn-secondary">🧹 Clear Session</button>
+      </div>
+    </aside>
+
+    <!-- Main Chat Sanctuary -->
+    <main class="chat-sanctuary">
+      <header class="chat-header">
+        <div class="header-left">
+          <div class="header-avatar">🧠</div>
+          <div>
+            <h1>Agent Sanctuary</h1>
+            <p>Direct local reasoning with native filesystem & terminal execution</p>
+          </div>
+        </div>
+        <div class="header-right">
+          <div id="checkpoint-status-pill" class="checkpoint-pill hidden" title="Active Context Checkpoint (Older steps pruned from LLM window)">
+            <span class="checkpoint-pin">📍</span>
+            <span id="checkpoint-status-text">Checkpoint: 0 steps</span>
+          </div>
+          <div class="api-badge">Port 3001</div>
+        </div>
+      </header>
+
+      <!-- Message History -->
+      <section id="messages-container" class="messages-container">
+        <div class="system-message">
+          <span class="system-icon">✨</span>
+          <p>Welcome to Local Agent Sanctuary. The model can inspect your code, search files, make edits, and execute terminal commands natively.</p>
+        </div>
+      </section>
+
+      <!-- Input Interface -->
+      <footer class="chat-footer">
+        <!-- Attachment Preview Bar -->
+        <div id="image-preview-bar" class="image-preview-bar hidden"></div>
+
+        <form id="chat-form" class="chat-form">
+          <div class="input-wrapper">
+            <!-- Hidden inputs for uploads -->
+            <input type="file" id="image-upload" class="hidden" multiple>
+            <input type="file" id="folder-upload" class="hidden" webkitdirectory directory multiple>
+            
+            <!-- Attachment Dropdown Menu -->
+            <div class="attachment-dropdown hidden" id="attachment-dropdown">
+              <button type="button" class="dropdown-item" id="attach-files-opt">
+                <span class="opt-icon">📄</span>
+                <span class="opt-text">Attach Files</span>
+              </button>
+              <button type="button" class="dropdown-item" id="attach-folder-opt">
+                <span class="opt-icon">📁</span>
+                <span class="opt-text">Attach Folder</span>
+              </button>
+            </div>
+
+            <button type="button" id="attach-btn" class="action-btn" title="Attach files or folder">
+              📎
+            </button>
+            <textarea id="prompt-input" placeholder="Query the oracle or upload a file..." rows="1" required></textarea>
+            <button type="submit" id="send-btn" class="send-btn">
+              <span>Send</span>
+              <span class="send-icon">➔</span>
+            </button>
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
