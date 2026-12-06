@@ -92,8 +92,185 @@ function isBinaryBuffer(buffer) {
 // ---------------------------------------------------------------------------
 
 /**
- * 1. list_dir
+ * 1b. tree_summary — Filtered, keyword-based directory navigation for rapid orientation
  */
+export async function toolTreeSummary({
+  path: relPath = '.',
+  keyword = '',
+  max_depth = 4,
+  include_files = true
+} = {}) {
+  const targetDir = resolveWorkspacePath(relPath);
+  const depthLimit = Math.max(1, Math.min(8, Number(max_depth) || 4));
+  const kw = String(keyword || '').trim().toLowerCase();
+
+  let matcher = null;
+  if (kw) {
+    try {
+      matcher = new RegExp(kw, 'i');
+    } catch {
+      matcher = new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    }
+  }
+
+  let matchedFiles = 0;
+  let matchedDirs = 0;
+  let totalScanned = 0;
+  const matches = [];
+
+  async function buildFilteredNode(currentPath, relFromRoot, depth) {
+    let stat;
+    try {
+      stat = await fs.lstat(currentPath);
+    } catch {
+      return null;
+    }
+
+    if (stat.isSymbolicLink()) return null;
+
+    const name = path.basename(currentPath) || relPath;
+    totalScanned++;
+
+    if (!stat.isDirectory()) {
+      if (!include_files) return null;
+
+      const pathMatches = !matcher || matcher.test(name) || matcher.test(relFromRoot);
+      let contentMatches = false;
+
+      // If keyword didn't match filename, check first 4KB of small text files for keyword orientation
+      if (!pathMatches && matcher && stat.size > 0 && stat.size <= 128 * 1024) {
+        try {
+          const buf = await fs.readFile(currentPath);
+          if (!isBinaryBuffer(buf)) {
+            const headText = buf.slice(0, 4096).toString('utf-8');
+            if (matcher.test(headText)) {
+              contentMatches = true;
+            }
+          }
+        } catch {
+          // Ignore unreadable
+        }
+      }
+
+      if (!pathMatches && !contentMatches) return null;
+
+      matchedFiles++;
+      const entryInfo = {
+        name,
+        path: relFromRoot,
+        type: 'file',
+        size: formatSize(stat.size),
+        matchType: pathMatches ? 'name' : 'content'
+      };
+      if (matches.length < 100) matches.push(entryInfo);
+      return entryInfo;
+    }
+
+    const dirNameMatches = !matcher || matcher.test(name) || (relFromRoot && matcher.test(relFromRoot));
+
+    if (depth >= depthLimit) {
+      if (dirNameMatches) {
+        matchedDirs++;
+        return { name, path: relFromRoot || '.', type: 'directory', truncated: true, children: [] };
+      }
+      return null;
+    }
+
+    let dirents = [];
+    try {
+      dirents = await fs.readdir(currentPath, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+
+    const children = [];
+    for (const d of dirents) {
+      if (IGNORED_NAMES.has(d.name) || d.name === 'github-release') continue;
+      if (d.isSymbolicLink && d.isSymbolicLink()) continue;
+
+      const childFull = path.join(currentPath, d.name);
+      const childRel = relFromRoot ? `${relFromRoot}/${d.name}` : d.name;
+      const childNode = await buildFilteredNode(childFull, childRel, depth + 1);
+      if (childNode) {
+        children.push(childNode);
+      }
+    }
+
+    // Sort directories first, then alphabetically
+    children.sort((a, b) => {
+      if (a.type === 'directory' && b.type !== 'directory') return -1;
+      if (a.type !== 'directory' && b.type === 'directory') return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    if (children.length > 0 || dirNameMatches || depth === 0) {
+      if (depth > 0) matchedDirs++;
+      return {
+        name,
+        path: relFromRoot || '.',
+        type: 'directory',
+        children
+      };
+    }
+
+    return null;
+  }
+
+  function renderTreeLines(node, prefix = '', isLast = true, isRoot = true) {
+    if (!node) return [];
+    const lines = [];
+    if (isRoot) {
+      lines.push(`📂 ${node.path === '.' ? path.basename(targetDir) || '.' : node.path}/`);
+    } else {
+      const connector = isLast ? '└── ' : '├── ';
+      if (node.type === 'directory') {
+        lines.push(`${prefix}${connector}📁 ${node.name}/${node.truncated ? ' …' : ''}`);
+      } else {
+        const tag = node.matchType === 'content' ? ' [keyword in content]' : '';
+        lines.push(`${prefix}${connector}📄 ${node.name} (${node.size})${tag}`);
+      }
+    }
+
+    if (node.children && node.children.length > 0) {
+      const childPrefix = isRoot ? '' : prefix + (isLast ? '    ' : '│   ');
+      const maxChildren = 60;
+      const slice = node.children.slice(0, maxChildren);
+      slice.forEach((child, idx) => {
+        const lastChild = idx === slice.length - 1 && node.children.length <= maxChildren;
+        lines.push(...renderTreeLines(child, childPrefix, lastChild, false));
+      });
+      if (node.children.length > maxChildren) {
+        lines.push(`${childPrefix}└── ... (${node.children.length - maxChildren} more items)`);
+      }
+    }
+    return lines;
+  }
+
+  try {
+    const stats = await fs.stat(targetDir);
+    if (!stats.isDirectory()) {
+      return { error: `Path "${relPath}" is not a directory.` };
+    }
+
+    const rootRel = path.relative(WORKSPACE_DIR, targetDir) || '.';
+    const treeNode = await buildFilteredNode(targetDir, rootRel === '.' ? '' : rootRel, 0);
+    const treeLines = renderTreeLines(treeNode);
+
+    return {
+      success: true,
+      root: rootRel,
+      keyword: keyword || null,
+      maxDepth: depthLimit,
+      matchedDirs,
+      matchedFiles,
+      totalScanned,
+      tree: treeLines.join('\n') || '(No matching entries found)',
+      matches: matches.slice(0, 50)
+    };
+  } catch (err) {
+    return { error: `Failed to generate tree_summary for "${relPath}": ${err.message}` };
+  }
+}
 export async function toolListDir({ path: relPath = '.' } = {}) {
   const targetDir = resolveWorkspacePath(relPath);
   try {
@@ -295,32 +472,311 @@ export async function toolGrepSearch({ query, path: relPath = '.', is_regex = fa
 }
 
 /**
- * 4. replace_file_content
+ * Helper: compute line-level similarity between two strings (0..1)
  */
-export async function toolReplaceFileContent({ path: relPath, target, replacement } = {}) {
+function computeLineSimilarity(a, b) {
+  const s1 = a.trim();
+  const s2 = b.trim();
+  if (s1 === s2) return 1.0;
+  if (!s1 || !s2) return 0.0;
+
+  // Token overlap + character bigram Dice coefficient
+  const getBigrams = (str) => {
+    const bigrams = new Map();
+    for (let i = 0; i < str.length - 1; i++) {
+      const bg = str.slice(i, i + 2);
+      bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+    }
+    return bigrams;
+  };
+
+  if (s1.length < 2 || s2.length < 2) return s1 === s2 ? 1.0 : 0.0;
+  const bg1 = getBigrams(s1);
+  const bg2 = getBigrams(s2);
+  let intersection = 0;
+  for (const [bg, count1] of bg1.entries()) {
+    if (bg2.has(bg)) {
+      intersection += Math.min(count1, bg2.get(bg));
+    }
+  }
+  return (2.0 * intersection) / ((s1.length - 1) + (s2.length - 1));
+}
+
+/**
+ * Helper: Re-indent replacement block to preserve the matched file block's base indentation
+ */
+function reindentReplacement(targetLines, replacementText, matchedFileLines) {
+  const getIndent = (line) => {
+    const m = line.match(/^([ \t]*)\S/);
+    return m ? m[1] : null;
+  };
+
+  let targetBaseIndent = null;
+  for (const l of targetLines) {
+    const ind = getIndent(l);
+    if (ind !== null && (targetBaseIndent === null || ind.length < targetBaseIndent.length)) {
+      targetBaseIndent = ind;
+    }
+  }
+
+  let fileBaseIndent = null;
+  for (const l of matchedFileLines) {
+    const ind = getIndent(l);
+    if (ind !== null && (fileBaseIndent === null || ind.length < fileBaseIndent.length)) {
+      fileBaseIndent = ind;
+    }
+  }
+
+  if (targetBaseIndent === null || fileBaseIndent === null || targetBaseIndent === fileBaseIndent) {
+    return replacementText;
+  }
+
+  const repLines = replacementText.replace(/\r\n/g, '\n').split('\n');
+  return repLines.map(line => {
+    if (!line.trim()) return line;
+    if (line.startsWith(targetBaseIndent)) {
+      return fileBaseIndent + line.slice(targetBaseIndent.length);
+    }
+    return fileBaseIndent + line.trimStart();
+  }).join('\n');
+}
+
+/**
+ * 4. replace_file_content (Context-Aware Search & Replace)
+ * Implements a 4-stage progressive matching pipeline to eliminate brittle exact-string failures:
+ *   Stage 1: Exact substring match (with CRLF/LF normalization and optional line-range scoping)
+ *   Stage 2: Trailing-whitespace normalized line block match
+ *   Stage 3: Indentation-agnostic & blank-line tolerant match with automatic re-indentation
+ *   Stage 4: Fuzzy context-anchor sliding window match (high similarity threshold >= 0.85)
+ */
+export async function toolReplaceFileContent({
+  path: relPath,
+  target,
+  replacement,
+  start_line,
+  end_line
+} = {}) {
   if (!relPath || target === undefined || replacement === undefined) {
     return { error: 'Parameters "path", "target", and "replacement" are all required.' };
   }
 
   const filePath = resolveWorkspacePath(relPath);
   try {
-    const content = await fs.readFile(filePath, 'utf-8');
-    const occurrences = content.split(target).length - 1;
+    const rawContent = await fs.readFile(filePath, 'utf-8');
+    const usesCRLF = rawContent.includes('\r\n');
+    const content = rawContent.replace(/\r\n/g, '\n');
+    const normTarget = String(target).replace(/\r\n/g, '\n');
+    const normReplacement = String(replacement).replace(/\r\n/g, '\n');
 
-    if (occurrences === 0) {
-      return { error: `Target string was not found in file "${relPath}". Verify exact character sequence including spaces and newlines.` };
-    }
-    if (occurrences > 1) {
-      return { error: `Target string appears ${occurrences} times in file "${relPath}". Provide more surrounding lines in "target" to uniquely identify the block.` };
+    const fileLines = content.split('\n');
+    const targetLines = normTarget.split('\n');
+
+    // Determine search window in fileLines (0-indexed inclusive)
+    const hasLineScope = (start_line !== undefined && !isNaN(start_line)) || (end_line !== undefined && !isNaN(end_line));
+    const exactWinStart = (start_line !== undefined && !isNaN(start_line))
+      ? Math.max(0, Number(start_line) - 1)
+      : 0;
+    const exactWinEnd = (end_line !== undefined && !isNaN(end_line))
+      ? Math.min(fileLines.length - 1, Number(end_line) - 1)
+      : fileLines.length - 1;
+    const winStart = hasLineScope ? Math.max(0, exactWinStart - 3) : 0;
+    const winEnd = hasLineScope ? Math.min(fileLines.length - 1, exactWinEnd + 3) : fileLines.length - 1;
+
+    const saveUpdatedLines = async (matchStartIdx, matchEndIdx, repStr, strategy) => {
+      const matchedSlice = fileLines.slice(matchStartIdx, matchEndIdx + 1);
+      const adjustedRep = (strategy === 'indentation_aware' || strategy === 'fuzzy_context_anchor')
+        ? reindentReplacement(targetLines, repStr, matchedSlice)
+        : repStr;
+
+      const updatedLines = [
+        ...fileLines.slice(0, matchStartIdx),
+        ...adjustedRep.split('\n'),
+        ...fileLines.slice(matchEndIdx + 1)
+      ];
+      const finalOutput = usesCRLF ? updatedLines.join('\r\n') : updatedLines.join('\n');
+      await fs.writeFile(filePath, finalOutput, 'utf-8');
+
+      return {
+        success: true,
+        path: relPath,
+        matchStrategy: strategy,
+        matchedLineRange: `${matchStartIdx + 1}-${matchEndIdx + 1}`,
+        message: `Successfully replaced content in ${relPath} (lines ${matchStartIdx + 1}-${matchEndIdx + 1}, strategy: ${strategy}).`
+      };
+    };
+
+    // -------------------------------------------------------------------------
+    // STAGE 1: Exact Match (within scoped range first, or whole file)
+    // -------------------------------------------------------------------------
+    if (hasLineScope) {
+      for (const [sIdx, eIdx] of [[exactWinStart, exactWinEnd], [winStart, winEnd]]) {
+        const scopedText = fileLines.slice(sIdx, eIdx + 1).join('\n');
+        const scopedOccurrences = scopedText.split(normTarget).length - 1;
+        if (scopedOccurrences === 1) {
+          const updatedScoped = scopedText.replace(normTarget, normReplacement);
+          const updatedLines = [
+            ...fileLines.slice(0, sIdx),
+            ...updatedScoped.split('\n'),
+            ...fileLines.slice(eIdx + 1)
+          ];
+          const finalOutput = usesCRLF ? updatedLines.join('\r\n') : updatedLines.join('\n');
+          await fs.writeFile(filePath, finalOutput, 'utf-8');
+          return {
+            success: true,
+            path: relPath,
+            matchStrategy: 'exact_scoped',
+            matchedLineRange: `${sIdx + 1}-${eIdx + 1}`,
+            message: `Successfully replaced content in ${relPath} within scoped lines.`
+          };
+        }
+      }
     }
 
-    const updated = content.replace(target, replacement);
-    await fs.writeFile(filePath, updated, 'utf-8');
+    const exactOccurrences = content.split(normTarget).length - 1;
+    if (exactOccurrences === 1) {
+      const beforeTarget = content.slice(0, content.indexOf(normTarget));
+      const startLineNum = beforeTarget.split('\n').length;
+      const endLineNum = startLineNum + targetLines.length - 1;
+      const updated = content.replace(normTarget, normReplacement);
+      const finalOutput = usesCRLF ? updated.replace(/\n/g, '\r\n') : updated;
+      await fs.writeFile(filePath, finalOutput, 'utf-8');
+      return {
+        success: true,
+        path: relPath,
+        matchStrategy: 'exact',
+        matchedLineRange: `${startLineNum}-${endLineNum}`,
+        message: `Successfully replaced content in ${relPath} (lines ${startLineNum}-${endLineNum}, strategy: exact).`
+      };
+    }
+
+    if (exactOccurrences > 1) {
+      return {
+        error: `Target string appears ${exactOccurrences} times in "${relPath}". Provide more surrounding context lines in "target" or specify "start_line" and "end_line" to disambiguate.`
+      };
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 2: Trailing-Whitespace Normalized Match
+    // -------------------------------------------------------------------------
+    const rtrimTarget = targetLines.map(l => l.trimEnd());
+    const stage2Matches = [];
+    for (let i = winStart; i <= winEnd - targetLines.length + 1; i++) {
+      let match = true;
+      for (let j = 0; j < targetLines.length; j++) {
+        if (fileLines[i + j].trimEnd() !== rtrimTarget[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) stage2Matches.push([i, i + targetLines.length - 1]);
+    }
+
+    if (stage2Matches.length === 1) {
+      return await saveUpdatedLines(stage2Matches[0][0], stage2Matches[0][1], normReplacement, 'whitespace_normalized');
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 3: Indentation-Agnostic & Blank-Line Tolerant Match
+    // -------------------------------------------------------------------------
+    const nonEmptyTarget = targetLines.map(l => l.trim()).filter(Boolean);
+    if (nonEmptyTarget.length > 0) {
+      const stage3Matches = [];
+
+      for (let i = winStart; i <= winEnd; i++) {
+        if (fileLines[i].trim() !== nonEmptyTarget[0]) continue;
+
+        let fileIdx = i;
+        let targetIdx = 0;
+        while (fileIdx <= winEnd && targetIdx < nonEmptyTarget.length) {
+          const fTrim = fileLines[fileIdx].trim();
+          if (!fTrim) {
+            fileIdx++;
+            continue;
+          }
+          if (fTrim === nonEmptyTarget[targetIdx]) {
+            targetIdx++;
+            if (targetIdx === nonEmptyTarget.length) break;
+            fileIdx++;
+          } else {
+            break;
+          }
+        }
+
+        if (targetIdx === nonEmptyTarget.length) {
+          stage3Matches.push([i, fileIdx]);
+        }
+      }
+
+      if (stage3Matches.length === 1) {
+        return await saveUpdatedLines(stage3Matches[0][0], stage3Matches[0][1], normReplacement, 'indentation_aware');
+      }
+      if (stage3Matches.length > 1) {
+        const lineNums = stage3Matches.map(m => `lines ${m[0] + 1}-${m[1] + 1}`).join(', ');
+        return {
+          error: `Indentation-aware match found ${stage3Matches.length} candidates in "${relPath}" (${lineNums}). Specify "start_line" and "end_line" or include more surrounding lines.`
+        };
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // STAGE 4: Fuzzy Context-Anchor Sliding Window Match
+    // -------------------------------------------------------------------------
+    const tLen = targetLines.length;
+    let bestScore = 0;
+    let secondBestScore = 0;
+    let bestWindow = null;
+
+    if (tLen >= 1 && fileLines.length >= 1) {
+      const windowLen = Math.min(tLen, winEnd - winStart + 1);
+      for (let i = winStart; i <= winEnd - windowLen + 1; i++) {
+        let sumSim = 0;
+        let nonBlankCount = 0;
+        for (let j = 0; j < windowLen; j++) {
+          const tLine = targetLines[j];
+          const fLine = fileLines[i + j];
+          if (!tLine.trim() && !fLine.trim()) continue;
+          nonBlankCount++;
+          sumSim += computeLineSimilarity(tLine, fLine);
+        }
+        const avgSim = nonBlankCount > 0 ? sumSim / nonBlankCount : 0;
+
+        // Require anchor similarity on first & last line when multi-line
+        const firstAnchorSim = computeLineSimilarity(targetLines[0], fileLines[i]);
+        const lastAnchorSim = computeLineSimilarity(targetLines[windowLen - 1], fileLines[i + windowLen - 1]);
+        const anchorBonus = (firstAnchorSim >= 0.75 && lastAnchorSim >= 0.75) ? 0.03 : -0.15;
+        const effectiveScore = avgSim + anchorBonus;
+
+        if (effectiveScore > bestScore) {
+          secondBestScore = bestScore;
+          bestScore = effectiveScore;
+          bestWindow = [i, i + windowLen - 1, avgSim];
+        } else if (effectiveScore > secondBestScore) {
+          secondBestScore = effectiveScore;
+        }
+      }
+    }
+
+    // Accept fuzzy context match only if high confidence (>= 0.85 raw similarity) and unambiguous
+    if (bestWindow && bestWindow[2] >= 0.85 && (bestScore - secondBestScore >= 0.08)) {
+      return await saveUpdatedLines(bestWindow[0], bestWindow[1], normReplacement, 'fuzzy_context_anchor');
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpful Diagnostic Snippet on Failure
+    // -------------------------------------------------------------------------
+    let closestHint = '';
+    if (bestWindow && bestWindow[2] >= 0.35) {
+      const hintStart = Math.max(0, bestWindow[0] - 2);
+      const hintEnd = Math.min(fileLines.length - 1, bestWindow[1] + 2);
+      const snippet = fileLines
+        .slice(hintStart, hintEnd + 1)
+        .map((l, idx) => `${hintStart + idx + 1}: ${l}`)
+        .join('\n');
+      closestHint = `\n\nClosest matching region in "${relPath}" (lines ${hintStart + 1}-${hintEnd + 1}, similarity ${(bestWindow[2] * 100).toFixed(0)}%):\n${snippet}`;
+    }
 
     return {
-      success: true,
-      path: relPath,
-      message: `Successfully replaced content in ${relPath}.`
+      error: `Target block was not found in file "${relPath}" (tried exact, whitespace-normalized, indentation-aware, and fuzzy context-anchor matching).${closestHint}`
     };
   } catch (err) {
     return { error: `Failed to replace content in "${relPath}": ${err.message}` };
@@ -387,13 +843,33 @@ export async function toolRunCommand({ command, timeout_ms = 15000 } = {}) {
 }
 
 /**
+ * Resolves the Python executable to run local diffusion.
+ * Checks DIFFUSION_PYTHON_PATH env, local .venv, parent .venv, and fallback to python3.
+ */
+export function getDiffusionPythonPath() {
+  if (process.env.DIFFUSION_PYTHON_PATH) {
+    return process.env.DIFFUSION_PYTHON_PATH;
+  }
+  const localVenv = path.join(__dirname, '.venv', 'bin', 'python');
+  if (fsSync.existsSync(localVenv)) {
+    return localVenv;
+  }
+  const parentVenv = path.join(__dirname, '..', '.venv', 'bin', 'python');
+  if (fsSync.existsSync(parentVenv)) {
+    return parentVenv;
+  }
+  return 'python3';
+}
+
+/**
  * 7. generate_image
  */
 export async function toolGenerateImage({ prompt, filename } = {}) {
   if (!prompt) return { error: 'Parameter "prompt" is required for generate_image.' };
 
-  const PYTHON_PATH = process.env.DIFFUSION_PYTHON_PATH || 'python3';
+  const PYTHON_PATH = getDiffusionPythonPath();
   const SCRIPT_PATH = path.join(__dirname, 'local_diffusion.py');
+  const device = process.env.DIFFUSION_DEVICE || 'auto';
 
   const safeName = filename
     ? filename.replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -404,7 +880,7 @@ export async function toolGenerateImage({ prompt, filename } = {}) {
   await fs.mkdir(outputDir, { recursive: true });
   const outputPath = path.join(outputDir, finalFilename);
 
-  const command = `"${PYTHON_PATH}" "${SCRIPT_PATH}" --prompt "${prompt.replace(/"/g, '\\"')}" --output "${outputPath}" --device mps`;
+  const command = `"${PYTHON_PATH}" "${SCRIPT_PATH}" --prompt "${prompt.replace(/"/g, '\\"')}" --output "${outputPath}" --device ${device}`;
 
   try {
     await execPromise(command, { timeout: 45000 });
@@ -442,8 +918,12 @@ export async function toolCompactContext({ reason, milestone, decision_path, heu
   });
   return {
     success: true,
-    message: `Context compacted and distilled into cold LoRA weights for branch "${result.summary.branch}".`,
+    message: `Context compacted, all hot/warm state cleared, and model reloaded with Cold LoRA Adapter embeddings for branch "${result.summary.branch}".`,
     compactionId: result.compactionId,
+    clearedAllContext: result.clearedAllContext,
+    modelReloaded: result.modelReloaded,
+    coldEmbeddingsCount: result.distillation.coldEmbeddingsCount || 0,
+    coldAdapterState: result.coldAdapterState,
     milestone: result.summary.milestone,
     heuristicsLearned: result.summary.heuristics,
     distillationSteps: result.distillation.steps,
@@ -452,13 +932,13 @@ export async function toolCompactContext({ reason, milestone, decision_path, heu
   };
 }
 
-export async function toolDelegateSubagent({ task, instructions = '', target_files = [], max_steps = 8 } = {}) {
+export async function toolDelegateSubagent({ task, instructions = '', target_files = [], max_steps } = {}) {
   if (!task) return { error: 'Task description is required for delegating to sub-agent.' };
   return await runSubAgent({
     task,
     instructions,
     targetFiles: target_files,
-    maxSteps: Number(max_steps) || 8
+    maxSteps: max_steps !== undefined && max_steps !== null ? Number(max_steps) : Infinity
   });
 }
 
@@ -473,6 +953,7 @@ export async function toolSwitchMemoryBranch({ branch_name } = {}) {
 
 export const TOOL_REGISTRY = {
   list_dir: toolListDir,
+  tree_summary: toolTreeSummary,
   view_file: toolViewFile,
   grep_search: toolGrepSearch,
   replace_file_content: toolReplaceFileContent,
@@ -498,6 +979,34 @@ export const TOOL_DEFINITIONS = [
           path: {
             type: 'string',
             description: 'Relative path to directory. Defaults to "." (root).'
+          }
+        }
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'tree_summary',
+      description: 'Provide a filtered, keyword-based directory tree summary for rapid workspace orientation. Prunes non-matching branches when a keyword is supplied.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative root directory path. Defaults to ".".'
+          },
+          keyword: {
+            type: 'string',
+            description: 'Optional keyword or regex to filter file/directory names and file headers.'
+          },
+          max_depth: {
+            type: 'integer',
+            description: 'Maximum traversal depth (default 4).'
+          },
+          include_files: {
+            type: 'boolean',
+            description: 'Whether to include files in the tree output (default true).'
           }
         }
       }
@@ -557,7 +1066,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'replace_file_content',
-      description: 'Replace an exact target block of code/text in a file with new replacement text.',
+      description: 'Context-aware Search & Replace in a file. Automatically handles exact matching, trailing whitespace normalization, indentation-aware matching with auto-reindentation, and fuzzy context-anchor matching. Optionally scope to start_line/end_line.',
       parameters: {
         type: 'object',
         properties: {
@@ -567,11 +1076,19 @@ export const TOOL_DEFINITIONS = [
           },
           target: {
             type: 'string',
-            description: 'Exact string to be replaced, including whitespace and newlines.'
+            description: 'Target code/text block to search for and replace.'
           },
           replacement: {
             type: 'string',
             description: 'New replacement text to insert.'
+          },
+          start_line: {
+            type: 'integer',
+            description: 'Optional 1-based start line hint to scope the search window.'
+          },
+          end_line: {
+            type: 'integer',
+            description: 'Optional 1-based end line hint to scope the search window.'
           }
         },
         required: ['path', 'target', 'replacement']
@@ -660,6 +1177,10 @@ export const TOOL_DEFINITIONS = [
           memory_id: {
             type: 'string',
             description: 'Optional exact memory ID for full raw output recall.'
+          },
+          branch: {
+            type: 'string',
+            description: 'Optional memory branch ("architect" or "subagent_scratchpad") to query.'
           }
         }
       }

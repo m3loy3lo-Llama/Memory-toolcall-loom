@@ -26,10 +26,37 @@ const compactBtnFooter = document.getElementById('compact-btn-footer');
 const tierHotVal = document.getElementById('tier-hot-val');
 const tierWarmVal = document.getElementById('tier-warm-val');
 const tierColdVal = document.getElementById('tier-cold-val');
+const tierScratchpadVal = document.getElementById('tier-scratchpad-val');
 const tierChainVal = document.getElementById('tier-chain-val');
 const checkpointStatusPill = document.getElementById('checkpoint-status-pill');
 const checkpointStatusText = document.getElementById('checkpoint-status-text');
+const sendBtn = document.getElementById('send-btn');
+const stopBtn = document.getElementById('stop-btn');
 let currentActiveModel = 'Assistant';
+let activeChatAbortController = null;
+
+function setGeneratingState(isGenerating) {
+  if (sendBtn) sendBtn.classList.toggle('hidden', isGenerating);
+  if (stopBtn) stopBtn.classList.toggle('hidden', !isGenerating);
+  if (engineStatus) {
+    engineStatus.textContent = isGenerating ? 'Generating / Executing Tools...' : 'Inference Ready';
+  }
+}
+
+if (stopBtn) {
+  stopBtn.addEventListener('click', async () => {
+    if (activeChatAbortController) {
+      activeChatAbortController.abort();
+      activeChatAbortController = null;
+    }
+    setGeneratingState(false);
+    try {
+      await fetch('/api/chat/stop', { method: 'POST' });
+    } catch {
+      // Ignore network errors on stop
+    }
+  });
+}
 
 // Auto-grow textarea
 promptInput.addEventListener('input', () => {
@@ -79,7 +106,10 @@ async function updateStatus() {
       }
       const memStatusText = document.getElementById('memory-status-text');
       if (memStatusText && data.workingMemory) {
-        memStatusText.textContent = `Memory: ${data.workingMemory.mutations} edits, ${data.workingMemory.observations} obs (${data.workingMemory.trajectories} trainable)`;
+        const coldCount = data.workingMemory.coldEmbeddings || 0;
+        memStatusText.textContent = coldCount > 0 && data.workingMemory.mutations === 0 && data.workingMemory.observations === 0
+          ? `Memory: Cold LoRA Active (${coldCount} latent vectors)`
+          : `Memory: ${data.workingMemory.mutations} edits, ${data.workingMemory.observations} obs (${data.workingMemory.trajectories} trainable)`;
       }
     }
   } catch {
@@ -103,7 +133,8 @@ async function loadAvailableModels() {
     data.models.forEach(model => {
       const opt = document.createElement('option');
       opt.value = model.path;
-      opt.textContent = `${model.name} (${model.sizeFormatted})`;
+      const visionBadge = model.hasVision ? ' 👁️' : '';
+      opt.textContent = `${model.displayName || model.name} (${model.sizeFormatted})${visionBadge}`;
       if (model.isActive) {
         opt.selected = true;
       }
@@ -156,7 +187,12 @@ async function updateTiers() {
         tierWarmVal.textContent = `${tiers.warm.compactionsCount || 0} summaries`;
       }
       if (tierColdVal && tiers.cold) {
-        tierColdVal.textContent = `${tiers.cold.trainSteps || 0} steps (${tiers.cold.heuristicsCount || 0} rules)`;
+        const embCount = tiers.cold.coldEmbeddingsCount || 0;
+        tierColdVal.textContent = `${tiers.cold.trainSteps || 0} steps (${embCount} vecs)`;
+      }
+      if (tierScratchpadVal && tiers.scratchpad) {
+        const scratchOps = (tiers.scratchpad.observations || 0) + (tiers.scratchpad.mutations || 0);
+        tierScratchpadVal.textContent = `${scratchOps} ops (${tiers.scratchpad.trainSteps || 0} steps)`;
       }
       if (tierChainVal && tiers.actionChains) {
         tierChainVal.textContent = tiers.actionChains.activeChainLength > 0 
@@ -212,7 +248,7 @@ if (branchSelector) {
 }
 
 // Render Checkpoint Divider & Card in UI
-function renderCheckpointCard({ id, milestone, decisionPath, heuristics, branch, distillationSteps, priorMsgCount, timestamp }) {
+function renderCheckpointCard({ id, milestone, decisionPath, heuristics, branch, distillationSteps, coldEmbeddingsCount, priorMsgCount, timestamp }) {
   const divider = document.createElement('div');
   divider.className = 'checkpoint-divider';
   divider.id = `checkpoint-${id}`;
@@ -226,8 +262,8 @@ function renderCheckpointCard({ id, milestone, decisionPath, heuristics, branch,
     <div class="checkpoint-card">
       <div class="checkpoint-card-header">
         <div class="checkpoint-title">
-          <span class="checkpoint-pin">📍</span>
-          <span class="checkpoint-badge">Context Checkpoint & LoRA Distillation</span>
+          <span class="checkpoint-pin">❄️</span>
+          <span class="checkpoint-badge">Cold LoRA Adapter Reload & Context Cleared</span>
           <span class="checkpoint-id">${id}</span>
         </div>
         <span class="checkpoint-time">${timestamp || new Date().toLocaleTimeString()}</span>
@@ -241,8 +277,8 @@ function renderCheckpointCard({ id, milestone, decisionPath, heuristics, branch,
         </div>
         ${heuristicsHtml ? `<div class="checkpoint-heuristics">${heuristicsHtml}</div>` : ''}
         <div class="checkpoint-meta-footer">
-          <span>❄️ Distilled ${distillationSteps} LoRA step(s) into branch "<code>${branch}</code>"</span>
-          <span class="checkpoint-prune-pill">✂️ ${priorMsgCount} prior turns sealed into cold memory</span>
+          <span>❄️ Model reloaded with ${coldEmbeddingsCount || distillationSteps} Cold LoRA 1280-dim embedding(s) on branch "<code>${branch}</code>" (${distillationSteps} LoRA steps)</span>
+          <span class="checkpoint-prune-pill">🧹 Cleared ${priorMsgCount} prior turns & hot memory</span>
         </div>
       </div>
     </div>
@@ -282,14 +318,15 @@ function applyContextCheckpoint(checkpointData) {
   const heuristics = activeCheckpoint.heuristics || checkpointData.summary?.heuristics || [];
   const branch = activeCheckpoint.branch || checkpointData.summary?.branch || 'general_heuristics';
   const distillationSteps = activeCheckpoint.distillationSteps || checkpointData.distillation?.steps || 0;
+  const coldEmbeddingsCount = activeCheckpoint.coldEmbeddingsCount || checkpointData.distillation?.coldEmbeddingsCount || distillationSteps;
 
-  // 1. Create distilled anchor message
-  const anchorContent = `📍 [Context Checkpoint: ${cpId}]\n` +
+  // 1. Create distilled Cold LoRA Adapter seed message
+  const anchorContent = `❄️ [Context Checkpoint: ${cpId} — Cold LoRA Adapter Reload]\n` +
     `• Milestone: ${milestone}\n` +
     `• Architectural Intent: ${decisionPath}\n` +
     `• Learned Heuristics: ${heuristics.length > 0 ? heuristics.join('; ') : 'Workspace safety and atomic diffs preserved'}\n` +
-    `• Active Branch: ${branch}\n\n` +
-    `[Context Checkpoint Active: ${priorMsgCount} prior message(s) sealed into cold LoRA memory. All subsequent turns feed strictly from this checkpoint forward.]`;
+    `• Active Branch: ${branch} (${coldEmbeddingsCount} Cold LoRA 1280-dim embeddings loaded)\n\n` +
+    `[All ${priorMsgCount} prior message(s) and hot/warm context cleared. Model reloaded with Cold LoRA Adapter embeddings.]`;
 
   const checkpointAnchor = {
     role: 'assistant',
@@ -299,13 +336,14 @@ function applyContextCheckpoint(checkpointData) {
     checkpoint_data: activeCheckpoint
   };
 
-  // 2. SEAL AND PRUNE: Only feed conversation steps from this checkpoint forward
+  // 2. CLEAR EVERYTHING: Wipe conversation history & UI chat log, keeping strictly the Cold LoRA Adapter seed
   conversationHistory = [checkpointAnchor];
+  messagesContainer.innerHTML = '';
 
   // 3. Update header status pill
   updateCheckpointPill();
 
-  // 4. Render sleek Checkpoint Divider & Card in chat
+  // 4. Render sleek Cold LoRA Reload Card in chat
   renderCheckpointCard({
     id: cpId,
     milestone,
@@ -313,6 +351,7 @@ function applyContextCheckpoint(checkpointData) {
     heuristics,
     branch,
     distillationSteps,
+    coldEmbeddingsCount,
     priorMsgCount,
     timestamp: new Date().toLocaleTimeString()
   });
@@ -520,7 +559,12 @@ function displayMessage(role, text, toolExecutions = [], reasoning = null, image
 
       let subDetail = '';
       if (isSubAgent && exec.result?.summary) {
+        const heurCount = exec.result.injectedHeuristics?.length || 0;
+        const selfCorrCount = exec.result.selfCorrectionsTriggered || 0;
         subDetail = `<div style="margin-top: 6px; font-size: 0.8rem; color: #a5b4fc; background: rgba(0,0,0,0.3); padding: 8px; border-radius: 6px;">
+          <div style="margin-bottom: 4px; font-size: 0.72rem; color: #818cf8;">
+            🧪 Branch: <code>${exec.result.memoryBranch || 'subagent_scratchpad'}</code> • 💉 ${heurCount} Invariant(s) Injected • 🔄 ${selfCorrCount} Self-Correction(s)
+          </div>
           <strong>Sub-Agent Report:</strong> ${exec.result.summary.slice(0, 300)}
         </div>`;
       } else if (isCompaction && exec.result?.milestone) {
@@ -666,16 +710,23 @@ chatForm.addEventListener('submit', async (e) => {
   messagesContainer.appendChild(loading);
   messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
+  const abortController = new AbortController();
+  activeChatAbortController = abortController;
+  setGeneratingState(true);
+
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         messages: conversationHistory
-      })
+      }),
+      signal: abortController.signal
     });
 
-    messagesContainer.removeChild(loading);
+    if (loading.parentNode) messagesContainer.removeChild(loading);
+    setGeneratingState(false);
+    activeChatAbortController = null;
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({}));
@@ -731,8 +782,15 @@ chatForm.addEventListener('submit', async (e) => {
       displayMessage('assistant', `⚠️ Error: Unexpected response format from server.`);
     }
   } catch (err) {
-    console.error('Chat request error:', err);
     if (loading.parentNode) messagesContainer.removeChild(loading);
+    setGeneratingState(false);
+    activeChatAbortController = null;
+
+    if (err.name === 'AbortError') {
+      displayMessage('assistant', '⏹️ Generation stopped by user.');
+      return;
+    }
+    console.error('Chat request error:', err);
     displayMessage('assistant', `❌ Error: ${err.message || 'Could not communicate with local model.'}`);
   }
 });

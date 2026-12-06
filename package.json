@@ -7,10 +7,12 @@
   "scripts": {
     "start": "node server.js",
     "ide": "node headless_ide/server.js",
-    "test": "node headless_ide/test_ide.js && node tests/test_distillation_and_hierarchy.js && node tests/test_context_checkpoint.js",
+    "test": "node headless_ide/test_ide.js && node tests/test_distillation_and_hierarchy.js && node tests/test_context_checkpoint.js && node tests/test_harness_upgrades.js && node tests/test_universal_memory_and_lora.js",
     "test:ide": "node headless_ide/test_ide.js",
     "test:memory": "node tests/test_distillation_and_hierarchy.js",
-    "test:checkpoint": "node tests/test_context_checkpoint.js"
+    "test:checkpoint": "node tests/test_context_checkpoint.js",
+    "test:upgrades": "node tests/test_harness_upgrades.js",
+    "test:universal": "node tests/test_universal_memory_and_lora.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

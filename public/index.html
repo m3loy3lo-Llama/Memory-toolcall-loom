@@ -71,6 +71,10 @@
             <span class="tier-label">❄️ Cold (LoRA Steps):</span>
             <span class="tier-val" id="tier-cold-val">0 steps</span>
           </div>
+          <div class="tier-stat-row">
+            <span class="tier-label">🧪 Sub-Agent Scratchpad:</span>
+            <span class="tier-val" id="tier-scratchpad-val">0 ops</span>
+          </div>
           <div class="tier-stat-row" style="font-size: 0.72rem; color: #818cf8; margin-top: 4px;">
             <span class="tier-label">🔗 Action Chain:</span>
             <span class="tier-val" id="tier-chain-val">idle</span>
@@ -81,6 +85,7 @@
           <h4>Active Native Tools</h4>
           <div class="tools-sidebar-list" id="tools-list">
             <span class="tool-tag">📁 list_dir</span>
+            <span class="tool-tag">🌲 tree_summary</span>
             <span class="tool-tag">📄 view_file</span>
             <span class="tool-tag">🔍 grep_search</span>
             <span class="tool-tag">✏️ replace_file</span>
@@ -160,6 +165,10 @@
               📎
             </button>
             <textarea id="prompt-input" placeholder="Query the oracle or upload a file..." rows="1" required></textarea>
+            <button type="button" id="stop-btn" class="stop-btn hidden" title="Stop current generation">
+              <span class="stop-icon">⏹</span>
+              <span>Stop</span>
+            </button>
             <button type="submit" id="send-btn" class="send-btn">
               <span>Send</span>
               <span class="send-icon">➔</span>

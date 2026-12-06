@@ -36,9 +36,11 @@ app.get('/api/status', (req, res) => {
     workspaceDir: WORKSPACE_DIR,
     tools: TOOL_DEFINITIONS.map(t => t.function.name),
     ctxSize: status.ctxSize,
+    coldAdapter: status.coldAdapter || null,
     workingMemory: {
       observations: memoryManager?.observations?.length || 0,
       mutations: memoryManager?.mutations?.length || 0,
+      coldEmbeddings: memoryManager?.coldAdapterEmbeddings?.length || 0,
       trajectories: (memoryManager?.trajectories?.length || memoryManager?.history?.length || 0)
     }
   });
@@ -79,6 +81,7 @@ app.post('/api/models/switch', async (req, res) => {
     }
     console.log(`🔄 Request to hot-swap model to: ${modelPath}`);
     const status = await modelManager.switchModel({ modelPath, mmprojPath, ctxSize, gpuLayers });
+    memoryManager.setActiveModel(status);
     res.json({ success: true, status });
   } catch (err) {
     console.error('❌ Failed to hot-swap model:', err);
@@ -86,36 +89,76 @@ app.post('/api/models/switch', async (req, res) => {
   }
 });
 
+// Active AbortController for stopping in-flight chat / agent execution
+let activeChatAbortController = null;
+
 /**
  * Chat & Agent Execution
  */
 app.post('/api/chat', async (req, res) => {
   try {
-    const { messages, temperature = 0.2, maxSteps = 30 } = req.body;
+    const { messages, temperature = 0.2, maxSteps } = req.body;
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: 'Messages array is required.' });
     }
 
-    console.log(`💬 [/api/chat] Incoming request with ${messages.length} messages (maxSteps: ${maxSteps})`);
+    // Abort any previous lingering run before starting a new one
+    if (activeChatAbortController) {
+      activeChatAbortController.abort();
+    }
+    const abortController = new AbortController();
+    activeChatAbortController = abortController;
+
+    res.on('close', () => {
+      if (!res.writableEnded && activeChatAbortController === abortController) {
+        console.log('⏹️ [/api/chat] Client disconnected — aborting active agent loop.');
+        abortController.abort();
+      }
+    });
+
+    const effectiveMaxSteps = maxSteps !== undefined && maxSteps !== null ? Number(maxSteps) : Infinity;
+    console.log(`💬 [/api/chat] Incoming request with ${messages.length} messages (maxSteps: ${effectiveMaxSteps === Infinity ? 'unlimited' : effectiveMaxSteps})`);
 
     const assistantMessage = await runAgentLoop({
       messages,
       temperature,
-      maxSteps: Number(maxSteps) || 30
+      maxSteps: effectiveMaxSteps,
+      signal: abortController.signal
     });
 
-    res.json({
-      success: true,
-      message: assistantMessage
-    });
+    if (activeChatAbortController === abortController) {
+      activeChatAbortController = null;
+    }
+
+    if (!res.headersSent) {
+      res.json({
+        success: true,
+        message: assistantMessage
+      });
+    }
   } catch (err) {
     console.error('❌ [/api/chat] Error executing agent loop:', err);
-    res.status(500).json({
-      success: false,
-      error: err.message || 'Internal server error while processing agent request.'
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        error: err.message || 'Internal server error while processing agent request.'
+      });
+    }
   }
+});
+
+/**
+ * Stop Active Chat / Agent Execution
+ */
+app.post('/api/chat/stop', (req, res) => {
+  console.log('⏹️ [/api/chat/stop] Stop requested by user.');
+  if (activeChatAbortController) {
+    activeChatAbortController.abort();
+    activeChatAbortController = null;
+    return res.json({ success: true, stopped: true, message: 'Active generation stopped.' });
+  }
+  res.json({ success: true, stopped: false, message: 'No active generation to stop.' });
 });
 
 /**
@@ -136,13 +179,18 @@ app.get('/api/memory', (req, res) => {
   res.json({
     mutations: memoryManager?.mutations || [],
     observations: memoryManager?.observations || [],
+    scratchpad: {
+      branch: 'subagent_scratchpad',
+      mutations: memoryManager?.scratchpad?.mutations || [],
+      observations: memoryManager?.scratchpad?.observations || []
+    },
     trajectoriesCount: (memoryManager?.trajectories?.length || memoryManager?.history?.length || 0),
     journal: memoryManager?.getJournalMarkdown ? memoryManager.getJournalMarkdown() : (memoryManager?.getMemorySummary ? memoryManager.getMemorySummary() : '')
   });
 });
 
 /**
- * Tiered Memory Status (Hot, Warm, Cold)
+ * Tiered Memory Status (Hot, Warm, Cold, & Sub-Agent Scratchpad)
  */
 app.get('/api/memory/tiers', (req, res) => {
   const tiers = compactionManager.getTiersStatus();
@@ -154,6 +202,12 @@ app.get('/api/memory/tiers', (req, res) => {
         liveObservations: memoryManager?.observations?.length || 0,
         liveTrajectories: memoryManager?.trajectories?.length || 0
       },
+      scratchpad: {
+        branch: 'subagent_scratchpad',
+        observations: memoryManager?.scratchpad?.observations?.length || 0,
+        mutations: memoryManager?.scratchpad?.mutations?.length || 0,
+        trainSteps: tiers.scratchpadTrainSteps || 0
+      },
       warm: {
         activeBranch: tiers.activeBranch,
         compactionsCount: tiers.warmCompactionsCount,
@@ -162,6 +216,7 @@ app.get('/api/memory/tiers', (req, res) => {
       cold: {
         branch: tiers.activeBranch,
         trainSteps: tiers.coldTrainSteps,
+        coldEmbeddingsCount: tiers.coldEmbeddingsCount || 0,
         heuristicsCount: tiers.heuristicsCount,
         recentHeuristics: tiers.recentHeuristics
       },
@@ -271,7 +326,7 @@ app.post('/api/agent/delegate', async (req, res) => {
       task,
       instructions,
       targetFiles,
-      maxSteps: Number(maxSteps) || 10
+      maxSteps: maxSteps !== undefined && maxSteps !== null ? Number(maxSteps) : Infinity
     });
     res.json({ success: true, result });
   } catch (err) {

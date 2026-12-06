@@ -12,7 +12,8 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { EMBEDDING_DIM, generateEmbedding, cosineSimilarity } from './memoryManager.js';
+import { EMBEDDING_DIM, generateEmbedding, cosineSimilarity, memoryManager as defaultMemoryManager } from './memoryManager.js';
+import { modelManager } from './modelManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,15 +30,24 @@ export const ADAPTER_ALPHA = 1.0;
  * Supports online gradient training, weight serialization, and contextual branching.
  */
 export class ColdWeightAdapter {
-  constructor(branchName = 'general_heuristics', storageDir = path.resolve(__dirname, 'trajectories/branches')) {
+  constructor(branchName = 'general_heuristics', storageDir = path.resolve(__dirname, 'trajectories/branches'), options = {}) {
     this.branchName = branchName;
     this.storageDir = storageDir;
-    this.rank = ADAPTER_RANK;
-    this.dim = EMBEDDING_DIM;
-    this.alpha = ADAPTER_ALPHA;
-    this.learningRate = 0.01;
+    this.rank = options.rank || ADAPTER_RANK;
+    this.dim = options.dim || EMBEDDING_DIM;
+    this.alpha = options.alpha ?? ADAPTER_ALPHA;
+    this.learningRate = options.learningRate ?? 0.01;
+    this.maxColdEmbeddings = options.maxColdEmbeddings ?? Infinity; // Unlimited by default
     this.trainSteps = 0;
     this.heuristicsLearned = [];
+    this.coldEmbeddings = []; // Distilled 1280-dim adapted latent vectors carried across sessions
+    this._coldIndex = new Map(); // O(1) lookup by sentence -> index in coldEmbeddings
+
+    // Pre-allocated scratch buffers for zero-allocation forward/backward passes
+    this._h = new Float32Array(this.rank);
+    this._delta = new Float32Array(this.dim);
+    this._gradDelta = new Float32Array(this.dim);
+    this._gradH = new Float32Array(this.rank);
 
     // Initialize low-rank matrices
     // W_A: Gaussian initialization with std = 1/sqrt(dim)
@@ -77,141 +87,245 @@ export class ColdWeightAdapter {
 
   /**
    * Forward pass: projects input vector x (1280) through adapter
-   * output = x + alpha * (x * W_A) * W_B
+   * output = normalize(x + alpha * (x * W_A) * W_B)
    */
   adapt(x) {
     if (!x || x.length !== this.dim) return x;
 
-    // 1. h = x * W_A (1 x rank)
-    const h = new Float32Array(this.rank);
-    for (let r = 0; r < this.rank; r++) {
-      let sum = 0;
-      for (let d = 0; d < this.dim; d++) {
-        sum += x[d] * this.W_A[d * this.rank + r];
+    const rank = this.rank;
+    const dim = this.dim;
+    const alpha = this.alpha;
+    const W_A = this.W_A;
+    const W_B = this.W_B;
+    const h = this._h;
+
+    // 1. h = x * W_A (1 x rank) - row-major traversal over x and W_A
+    h.fill(0);
+    for (let d = 0; d < dim; d++) {
+      const xd = x[d];
+      if (xd === 0) continue;
+      const offset = d * rank;
+      for (let r = 0; r < rank; r++) {
+        h[r] += xd * W_A[offset + r];
       }
-      h[r] = sum;
     }
 
-    // 2. delta = alpha * (h * W_B) (1 x dim)
-    const out = new Float32Array(this.dim);
-    for (let d = 0; d < this.dim; d++) {
-      let sum = 0;
-      for (let r = 0; r < this.rank; r++) {
-        sum += h[r] * this.W_B[r * this.dim + d];
+    // 2. out = x + alpha * (h * W_B) (1 x dim)
+    const out = new Float32Array(dim);
+    for (let d = 0; d < dim; d++) {
+      out[d] = x[d];
+    }
+    for (let r = 0; r < rank; r++) {
+      const hr = alpha * h[r];
+      if (hr === 0) continue;
+      const offset = r * dim;
+      for (let d = 0; d < dim; d++) {
+        out[d] += hr * W_B[offset + d];
       }
-      out[d] = x[d] + this.alpha * sum;
     }
 
     // L2 Normalize
     let norm = 0;
-    for (let d = 0; d < this.dim; d++) norm += out[d] * out[d];
+    for (let d = 0; d < dim; d++) norm += out[d] * out[d];
     norm = Math.sqrt(norm);
     if (norm > 0) {
-      for (let d = 0; d < this.dim; d++) out[d] /= norm;
+      const invNorm = 1.0 / norm;
+      for (let d = 0; d < dim; d++) out[d] *= invNorm;
     }
 
     return out;
   }
 
   /**
-   * Online training step: Backpropagate reconstruction/transition loss into W_A and W_B
-   * min || adapt(x) - target ||^2
+   * Zero-allocation online training step: Backpropagate reconstruction/transition loss into W_A and W_B
+   * min || (x + alpha * (x * W_A) * W_B) - target ||^2
    */
   trainPair(inputVec, targetVec, learningRate = this.learningRate) {
     if (!inputVec || !targetVec) return 0;
 
-    // 1. Forward
-    const h = new Float32Array(this.rank);
-    for (let r = 0; r < this.rank; r++) {
-      let sum = 0;
-      for (let d = 0; d < this.dim; d++) {
-        sum += inputVec[d] * this.W_A[d * this.rank + r];
+    const rank = this.rank;
+    const dim = this.dim;
+    const alpha = this.alpha;
+    const W_A = this.W_A;
+    const W_B = this.W_B;
+    const h = this._h;
+    const delta = this._delta;
+    const gradDelta = this._gradDelta;
+    const gradH = this._gradH;
+
+    // 1. Forward: h = inputVec * W_A (cache-friendly row-major)
+    h.fill(0);
+    for (let d = 0; d < dim; d++) {
+      const xd = inputVec[d];
+      if (xd === 0) continue;
+      const offset = d * rank;
+      for (let r = 0; r < rank; r++) {
+        h[r] += xd * W_A[offset + r];
       }
-      h[r] = sum;
     }
 
-    const delta = new Float32Array(this.dim);
-    for (let d = 0; d < this.dim; d++) {
-      let sum = 0;
-      for (let r = 0; r < this.rank; r++) {
-        sum += h[r] * this.W_B[r * this.dim + d];
+    // 2. delta = alpha * (h * W_B) (cache-friendly row-major)
+    delta.fill(0);
+    for (let r = 0; r < rank; r++) {
+      const hr = alpha * h[r];
+      if (hr === 0) continue;
+      const offset = r * dim;
+      for (let d = 0; d < dim; d++) {
+        delta[d] += hr * W_B[offset + d];
       }
-      delta[d] = this.alpha * sum;
     }
 
-    // Loss grad wrt delta: error = (input + delta) - target
+    // 3. Loss & grad wrt delta
     let loss = 0;
-    const gradDelta = new Float32Array(this.dim);
-    for (let d = 0; d < this.dim; d++) {
+    const twoAlpha = 2.0 * alpha;
+    for (let d = 0; d < dim; d++) {
       const err = (inputVec[d] + delta[d]) - targetVec[d];
       loss += err * err;
-      gradDelta[d] = 2.0 * err * this.alpha;
+      gradDelta[d] = twoAlpha * err;
     }
 
-    // Gradient wrt W_B and h
-    const gradH = new Float32Array(this.rank);
-    for (let r = 0; r < this.rank; r++) {
+    // 4. Gradient wrt W_B and h
+    for (let r = 0; r < rank; r++) {
+      const lrHr = learningRate * h[r];
+      const offset = r * dim;
       let sumH = 0;
-      for (let d = 0; d < this.dim; d++) {
+      for (let d = 0; d < dim; d++) {
         const g = gradDelta[d];
-        sumH += g * this.W_B[r * this.dim + d];
-        // Update W_B: W_B[r, d] -= lr * h[r] * gradDelta[d]
-        this.W_B[r * this.dim + d] -= learningRate * h[r] * g;
+        sumH += g * W_B[offset + d];
+        W_B[offset + d] -= lrHr * g;
       }
       gradH[r] = sumH;
     }
 
-    // Update W_A: W_A[d, r] -= lr * inputVec[d] * gradH[r]
-    for (let d = 0; d < this.dim; d++) {
-      for (let r = 0; r < this.rank; r++) {
-        this.W_A[d * this.rank + r] -= learningRate * inputVec[d] * gradH[r];
+    // 5. Update W_A
+    for (let d = 0; d < dim; d++) {
+      const lrXd = learningRate * inputVec[d];
+      if (lrXd === 0) continue;
+      const offset = d * rank;
+      for (let r = 0; r < rank; r++) {
+        W_A[offset + r] -= lrXd * gradH[r];
       }
     }
 
     this.trainSteps++;
-    return loss / this.dim;
+    return loss / dim;
   }
 
   /**
-   * Distill a collection of vectors (observations, mutations, action transitions) into weights
+   * Distill a collection of vectors (observations, mutations, action transitions) into weights.
+   * Supports unlimited embeddings with O(1) Map indexing and zero-allocation inner loops.
    */
-  distillBatch(pairs, epochs = 2) {
+  distillBatch(pairs, epochs = 2, options = {}) {
     if (!pairs || pairs.length === 0) return { steps: 0, avgLoss: 0 };
+    const lr = options.learningRate ?? this.learningRate;
+    const saveAfter = options.save !== false;
     let totalLoss = 0;
     let count = 0;
 
     for (let ep = 0; ep < epochs; ep++) {
-      for (const pair of pairs) {
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
         const inputVec = pair.input || pair.embedding;
         const targetVec = pair.target || pair.embedding;
         if (inputVec && targetVec) {
-          const l = this.trainPair(inputVec, targetVec);
-          totalLoss += l;
+          totalLoss += this.trainPair(inputVec, targetVec, lr);
           count++;
         }
       }
     }
 
-    this.saveWeightsSync();
+    // Project distilled pairs through the freshly trained LoRA matrices (W_A, W_B)
+    // and store the adapted 1280-dim Float32Array embeddings inside the Cold Adapter
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      const inputVec = pair.input || pair.embedding;
+      if (!inputVec) continue;
+
+      const adapted = this.adapt(inputVec);
+      const sentence = pair.sentence || pair.summary || `Cold LoRA anchor #${this.coldEmbeddings.length + 1}`;
+      const entry = {
+        id: `cold_${nowMs}_${i}_${Math.random().toString(36).substr(2, 4)}`,
+        branch: this.branchName,
+        sentence,
+        metadata: pair.metadata || { type: 'cold_lora' },
+        adaptedEmbedding: adapted,
+        timestamp: nowIso
+      };
+
+      const existingIdx = this._coldIndex.get(sentence);
+      if (existingIdx !== undefined && existingIdx < this.coldEmbeddings.length) {
+        this.coldEmbeddings[existingIdx] = entry;
+      } else {
+        this._coldIndex.set(sentence, this.coldEmbeddings.length);
+        this.coldEmbeddings.push(entry);
+      }
+    }
+
+    // Only trim if an explicit finite cap was configured
+    if (Number.isFinite(this.maxColdEmbeddings) && this.coldEmbeddings.length > this.maxColdEmbeddings) {
+      this.coldEmbeddings = this.coldEmbeddings.slice(-this.maxColdEmbeddings);
+      this._rebuildColdIndex();
+    }
+
+    if (saveAfter) {
+      this.saveWeightsSync();
+    }
     return {
       steps: count,
       avgLoss: count > 0 ? (totalLoss / count) : 0,
-      totalTrainSteps: this.trainSteps
+      totalTrainSteps: this.trainSteps,
+      coldEmbeddingsCount: this.coldEmbeddings.length
+    };
+  }
+
+  _rebuildColdIndex() {
+    this._coldIndex.clear();
+    for (let i = 0; i < this.coldEmbeddings.length; i++) {
+      this._coldIndex.set(this.coldEmbeddings[i].sentence, i);
+    }
+  }
+
+  exportColdSessionPayload() {
+    return {
+      branchName: this.branchName,
+      dim: this.dim,
+      rank: this.rank,
+      trainSteps: this.trainSteps,
+      heuristicsLearned: this.heuristicsLearned,
+      coldEmbeddingsCount: this.coldEmbeddings.length,
+      coldEmbeddings: this.coldEmbeddings
     };
   }
 
   saveWeightsSync() {
     try {
+      const serializedCold = this.coldEmbeddings.map(ce => {
+        const vec = ce.adaptedEmbedding instanceof Float32Array
+          ? ce.adaptedEmbedding
+          : new Float32Array(ce.adaptedEmbedding || []);
+        return {
+          id: ce.id,
+          branch: ce.branch,
+          sentence: ce.sentence,
+          metadata: ce.metadata,
+          adaptedEmbedding_b64: Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength).toString('base64'),
+          timestamp: ce.timestamp
+        };
+      });
+
       const data = {
         branchName: this.branchName,
         dim: this.dim,
         rank: this.rank,
         trainSteps: this.trainSteps,
         heuristicsLearned: this.heuristicsLearned,
+        coldEmbeddings: serializedCold,
         updatedAt: new Date().toISOString(),
         // Encode weights as base64 for fast compact JSON storage
-        W_A: Buffer.from(this.W_A.buffer).toString('base64'),
-        W_B: Buffer.from(this.W_B.buffer).toString('base64')
+        W_A: Buffer.from(this.W_A.buffer, this.W_A.byteOffset, this.W_A.byteLength).toString('base64'),
+        W_B: Buffer.from(this.W_B.buffer, this.W_B.byteOffset, this.W_B.byteLength).toString('base64')
       };
       fsSync.writeFileSync(this.getFilePath(), JSON.stringify(data), 'utf-8');
     } catch (err) {
@@ -232,6 +346,26 @@ export class ColdWeightAdapter {
         this.W_B = new Float32Array(bufB.buffer, bufB.byteOffset, bufB.length / Float32Array.BYTES_PER_ELEMENT);
         this.trainSteps = parsed.trainSteps || 0;
         this.heuristicsLearned = parsed.heuristicsLearned || [];
+        this.coldEmbeddings = Array.isArray(parsed.coldEmbeddings)
+          ? parsed.coldEmbeddings.map(ce => {
+              let vec;
+              if (ce.adaptedEmbedding_b64) {
+                const b = Buffer.from(ce.adaptedEmbedding_b64, 'base64');
+                vec = new Float32Array(b.buffer, b.byteOffset, b.length / Float32Array.BYTES_PER_ELEMENT);
+              } else {
+                vec = new Float32Array(ce.adaptedEmbedding || []);
+              }
+              return {
+                id: ce.id,
+                branch: ce.branch,
+                sentence: ce.sentence,
+                metadata: ce.metadata,
+                adaptedEmbedding: vec,
+                timestamp: ce.timestamp
+              };
+            })
+          : [];
+        this._rebuildColdIndex();
         return true;
       }
     } catch (err) {
@@ -263,7 +397,7 @@ export class ActionChainTracker {
       args: typeof args === 'object' ? args : { raw: args },
       summary: resultSummary,
       isSuccess,
-      embedding: Array.from(embedding),
+      embedding,
       timestamp: Date.now()
     };
 
@@ -309,6 +443,7 @@ export class ActionChainTracker {
 
     switch (last.tool) {
       case 'list_dir':
+      case 'tree_summary':
         return { tool: 'grep_search', reason: 'Locate key project symbols or implementation keywords in discovered files.' };
       case 'grep_search':
         return { tool: 'view_file', reason: 'Read the lines containing the matched symbol with full context.' };
@@ -374,11 +509,13 @@ export class CompactionManager {
     this.storageDir = options.storageDir || path.resolve(__dirname, 'trajectories');
     this.activeBranch = options.defaultBranch || 'general_heuristics';
     
-    // Core adapters: Base heuristics + Project-specific branch
+    // Core adapters: Base heuristics + Project-specific branch + Isolated Sub-Agent Scratchpad branch
     this.baseAdapter = new ColdWeightAdapter('general_heuristics', path.join(this.storageDir, 'branches'));
     this.projectAdapter = new ColdWeightAdapter(this.activeBranch, path.join(this.storageDir, 'branches'));
+    this.scratchpadAdapter = new ColdWeightAdapter('subagent_scratchpad', path.join(this.storageDir, 'branches'));
     
     this.actionChainTracker = new ActionChainTracker();
+    this.scratchpadChainTracker = new ActionChainTracker();
     this.compactions = []; // Warm memory compaction records
     this.maxWarmRecords = 15;
 
@@ -436,10 +573,16 @@ export class CompactionManager {
     this.projectAdapter = new ColdWeightAdapter(this.activeBranch, path.join(this.storageDir, 'branches'));
     await this._loadCompactions();
 
+    if (defaultMemoryManager && typeof defaultMemoryManager.resetAndHydrateFromColdAdapter === 'function') {
+      defaultMemoryManager.resetAndHydrateFromColdAdapter(this.projectAdapter);
+    }
+    await modelManager.reloadWithColdAdapter(this.projectAdapter);
+
     return {
       success: true,
       branch: this.activeBranch,
       trainSteps: this.projectAdapter.trainSteps,
+      coldEmbeddingsCount: this.projectAdapter.coldEmbeddings.length,
       heuristicsCount: this.projectAdapter.heuristicsLearned.length
     };
   }
@@ -457,19 +600,61 @@ export class CompactionManager {
         .map(f => f.replace(/^adapter_/, '').replace(/\.json$/, ''));
       
       if (!branches.includes('general_heuristics')) branches.unshift('general_heuristics');
+      if (!branches.includes('subagent_scratchpad')) branches.push('subagent_scratchpad');
       if (!branches.includes(this.activeBranch)) branches.push(this.activeBranch);
       return [...new Set(branches)];
     } catch {
-      return [this.activeBranch];
+      return [this.activeBranch, 'subagent_scratchpad'];
     }
   }
 
   /**
-   * SMART COMPACTION:
+   * Gather active architectural invariants and learned heuristics for Heuristic Injection
+   */
+  getActiveHeuristics() {
+    const defaultInvariants = [
+      'Use surgical diffs (ide_apply_diff) or context-aware replace_file_content over whole-file overwrites.',
+      'Run ide_lint and ide_build immediately following atomic file mutations to verify syntax.',
+      'Query symbols with ide_get_symbols prior to refactoring to preserve public signatures.'
+    ];
+
+    const fromLatestCompaction = this.compactions[0]?.heuristics || [];
+    const fromProject = this.projectAdapter?.heuristicsLearned || [];
+    const fromBase = this.baseAdapter?.heuristicsLearned || [];
+
+    const combined = [...new Set([...fromLatestCompaction, ...fromProject.slice(-6), ...fromBase.slice(-4)])].filter(Boolean);
+    return (combined.length > 0 ? combined : defaultInvariants).slice(0, 8);
+  }
+
+  /**
+   * Automatically appends active architectural invariants to sub-agent instructions during delegation
+   */
+  injectHeuristicsIntoInstructions(instructions = '') {
+    const invariants = this.getActiveHeuristics();
+    const latestDecisionPath = this.compactions[0]?.decisionPath || 'Maintain strict syntax validity, atomic modifications, and symbol signature preservation.';
+    const invariantBlock = [
+      `[Automated Heuristic Injection — Active Architectural Invariants (Branch: "${this.activeBranch}")]:`,
+      `- Architectural Decision Context: ${latestDecisionPath}`,
+      ...invariants.map((h, i) => `  ${i + 1}. [INVARIANT] ${h}`)
+    ].join('\n');
+
+    const enrichedInstructions = instructions
+      ? `${instructions.trim()}\n\n${invariantBlock}`
+      : invariantBlock;
+
+    return {
+      enrichedInstructions,
+      injectedHeuristics: invariants,
+      sourceBranch: this.activeBranch
+    };
+  }
+
+  /**
+   * SMART COMPACTION & COLD LORA RELOAD:
    * 1. Summarizes the "why": heuristics, decisions, intent, and workspace state
-   * 2. Distills warm session into cold LoRA weight updates
-   * 3. Trains sub-agent on action chains and connective tissue
-   * 4. Produces a lightweight, crystal-clear handover context for the incoming agent
+   * 2. Distills hot/warm session embeddings into Cold LoRA Adapter weight updates & adapted 1280-dim embeddings
+   * 3. Clears all Hot & Warm working memory and conversation bloat
+   * 4. Reloads a fresh model instance seeded strictly with the Cold LoRA Adapter embeddings
    */
   async compactContext({
     reason = 'Context milestone reached',
@@ -478,14 +663,15 @@ export class CompactionManager {
     decisionPath = '',
     memoryManager = null
   } = {}) {
+    const activeMem = memoryManager || defaultMemoryManager;
     const timestamp = new Date().toISOString();
     const id = `compact_${Date.now()}`;
 
     console.log(`🧹 [Smart Compaction] Initiating compaction (${reason}) on branch "${this.activeBranch}"...`);
 
-    // 1. Gather recent observations & mutations
-    const recentMutations = memoryManager?.mutations || [];
-    const recentObservations = memoryManager?.observations || [];
+    // 1. Gather recent observations & mutations before clearing
+    const recentMutations = [...(activeMem?.mutations || [])];
+    const recentObservations = [...(activeMem?.observations || [])];
     
     // 2. Extract action chain transitions
     const transitionPairs = this.actionChainTracker.extractTransitionPairs();
@@ -511,17 +697,39 @@ export class CompactionManager {
       toolsUsed: [...new Set(completedChain.map(s => s.tool))]
     };
 
-    // Store into warm memory records
-    this.compactions.unshift(structuredSummary);
-    if (this.compactions.length > this.maxWarmRecords) this.compactions.pop();
+    // Keep only the latest compaction checkpoint record as metadata
+    this.compactions = [structuredSummary];
     await this._saveCompactions();
 
     // 4. COLD TIER DISTILLATION:
-    // Generate embeddings for the compaction summary & heuristics
+    // Generate embeddings for the compaction summary, heuristics, and recent mutations/observations
     const summaryText = `Compaction ${milestone}: ${structuredSummary.decisionPath}. Heuristics: ${structuredSummary.heuristics.join('; ')}`;
     const summaryEmbedding = generateEmbedding(summaryText);
 
     const distillationPairs = [...transitionPairs];
+
+    // Include recent live mutations & top observations so their latent vectors live inside the Cold LoRA Adapter
+    recentMutations.slice(0, 8).forEach(m => {
+      const mText = `Modified ${m.file} via ${m.tool}: ${m.changeSummary}`;
+      const mVec = m.embedding ? new Float32Array(m.embedding) : generateEmbedding(mText);
+      distillationPairs.push({
+        input: mVec,
+        target: mVec,
+        sentence: mText,
+        metadata: { type: 'mutation_anchor', file: m.file, tool: m.tool }
+      });
+    });
+
+    recentObservations.slice(0, 6).forEach(o => {
+      const oText = `Observed via ${o.tool}: ${o.summary}`;
+      const oVec = o.embedding ? new Float32Array(o.embedding) : generateEmbedding(oText);
+      distillationPairs.push({
+        input: oVec,
+        target: oVec,
+        sentence: oText,
+        metadata: { type: 'observation_anchor', tool: o.tool }
+      });
+    });
     
     // Add summary embedding as a high-value anchor
     distillationPairs.push({
@@ -547,9 +755,24 @@ export class CompactionManager {
 
     // Train the Cold Weight Adapter on this batch (Online LoRA step)
     const trainResult = this.projectAdapter.distillBatch(distillationPairs, 3);
-    console.log(`🧊 [Cold Distillation] Trained ${trainResult.steps} steps into adapter "${this.activeBranch}" (loss: ${trainResult.avgLoss.toFixed(5)})`);
+    console.log(`🧊 [Cold Distillation] Trained ${trainResult.steps} steps into adapter "${this.activeBranch}" (${this.projectAdapter.coldEmbeddings.length} cold embeddings stored, loss: ${trainResult.avgLoss.toFixed(5)})`);
 
-    // 5. Build Helper Prompt / Handover Briefing for the Next Agent / Sub-Agent
+    // 5. CLEAR EVERYTHING & HYDRATE strictly from Cold LoRA Adapter embeddings!
+    let memoryResetStatus = { clearedHotMemory: true, hydratedEmbeddingsCount: this.projectAdapter.coldEmbeddings.length };
+    if (activeMem && typeof activeMem.resetAndHydrateFromColdAdapter === 'function') {
+      memoryResetStatus = activeMem.resetAndHydrateFromColdAdapter(this.projectAdapter);
+    } else if (activeMem && typeof activeMem.clear === 'function') {
+      activeMem.clear();
+    }
+    this.actionChainTracker.chain = [];
+    this.actionChainTracker.completedChains = [];
+    this.scratchpadChainTracker.chain = [];
+    this.scratchpadChainTracker.completedChains = [];
+
+    // 6. RELOAD MODEL with a clean KV cache & bind Cold LoRA Adapter embeddings
+    const coldAdapterReload = await modelManager.reloadWithColdAdapter(this.projectAdapter);
+
+    // 7. Build Handover Briefing derived from Cold LoRA Adapter embeddings
     const handoverBrief = this.generateHandoverMarkdown(structuredSummary);
 
     const checkpoint = {
@@ -563,12 +786,20 @@ export class CompactionManager {
       filesModified: structuredSummary.filesModified,
       actionChainLength: structuredSummary.actionChainLength,
       distillationSteps: trainResult.steps,
+      coldEmbeddingsCount: this.projectAdapter.coldEmbeddings.length,
+      clearedAllContext: true,
+      modelReloaded: true,
+      coldAdapterState: coldAdapterReload,
       handoverBrief
     };
 
     return {
       success: true,
       compactionId: id,
+      clearedAllContext: true,
+      modelReloaded: true,
+      memoryReset: memoryResetStatus,
+      coldAdapterState: coldAdapterReload,
       summary: structuredSummary,
       distillation: trainResult,
       handoverBrief,
@@ -600,6 +831,7 @@ export class CompactionManager {
     }
 
     const nextSug = this.actionChainTracker.suggestNextAction();
+    md += `- **Cold LoRA Adapter Embeddings**: ${this.projectAdapter.coldEmbeddings.length} adapted 1280-dim latent vectors loaded\n`;
     md += `- **Recommended Next Action**: Call \`${nextSug.tool}\` (${nextSug.reason})\n`;
 
     return md;
@@ -610,8 +842,10 @@ export class CompactionManager {
       activeBranch: this.activeBranch,
       warmCompactionsCount: this.compactions.length,
       coldTrainSteps: this.projectAdapter.trainSteps,
-      heuristicsCount: this.projectAdapter.heuristicsLearned.length,
-      recentHeuristics: this.projectAdapter.heuristicsLearned.slice(-5),
+      coldEmbeddingsCount: this.projectAdapter.coldEmbeddings?.length || 0,
+      scratchpadTrainSteps: this.scratchpadAdapter ? this.scratchpadAdapter.trainSteps : 0,
+      heuristicsCount: this.getActiveHeuristics().length,
+      recentHeuristics: this.getActiveHeuristics().slice(-5),
       activeChainLength: this.actionChainTracker.chain.length
     };
   }

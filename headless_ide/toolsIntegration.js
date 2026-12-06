@@ -137,13 +137,17 @@ export const IDE_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'ide_lint',
-      description: 'Check a C/C++ or JS file for syntax and compiler errors.',
+      description: 'Check a C/C++, JS, or JSON file for syntax and compiler errors, with optional minor syntax auto-fixing and self-correction context.',
       parameters: {
         type: 'object',
         properties: {
           path: {
             type: 'string',
             description: 'Relative path to file to lint.'
+          },
+          auto_fix: {
+            type: 'boolean',
+            description: 'Automatically fix deterministic minor syntax errors (e.g. BOM, trailing JSON commas, smart quotes). Defaults to true.'
           }
         },
         required: ['path']
@@ -191,8 +195,8 @@ export const IDE_TOOL_HANDLERS = {
   ide_replace_all: async ({ path: relPath, regex, replacement } = {}) => {
     return await replaceAllInFile(relPath, regex, replacement);
   },
-  ide_lint: async ({ path: relPath } = {}) => {
-    return await lintFileOrProject(relPath);
+  ide_lint: async ({ path: relPath, auto_fix = true } = {}) => {
+    return await lintFileOrProject(relPath, { autoFix: auto_fix !== false });
   },
   ide_build: async ({ directory = '.', command = 'make' } = {}) => {
     return await buildProject(directory, command);

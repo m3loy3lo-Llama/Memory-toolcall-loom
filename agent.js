@@ -2,6 +2,7 @@ import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { modelManager } from './modelManager.js';
 import { memoryManager } from './memoryManager.js';
 import { compactionManager } from './distillationEngine.js';
+import { extractUniversalToolCalls, extractReasoning, fetchWithRetry } from './modelUtils.js';
 
 const SYSTEM_PROMPT = `You are the Lead Architect in a hierarchical local AI engineering system.
 You have direct native access to filesystem and terminal tools, plus the ability to delegate implementation tasks to a Senior Developer sub-agent, distill reasoning into cold LoRA weights via smart compaction, and switch contextual memory branches.
@@ -11,14 +12,14 @@ Hierarchical System Roles:
 2. Senior Developer (Sub-Agent): Delegated via delegate_subagent to execute concrete file navigations, code inspections, and surgical modifications.
 
 Core Capabilities & Tools:
-1. Workspace Exploration: list_dir(path), view_file(path, start_line, end_line), grep_search(query, path, is_regex).
-2. Atomic Modification: replace_file_content(path, target, replacement), write_file(path, content, overwrite).
+1. Workspace Exploration: list_dir(path), tree_summary(path, keyword, max_depth), view_file(path, start_line, end_line), grep_search(query, path, is_regex).
+2. Atomic Modification: replace_file_content(path, target, replacement, start_line, end_line) [context-aware search & replace], write_file(path, content, overwrite).
 3. Terminal & Execution: run_command(command), generate_image(prompt, filename).
-4. Headless IDE Tools: ide_get_symbols(path), ide_find_references(symbol_name, target_dir), ide_get_context(path, line, window), ide_apply_diff(path, diff), ide_replace_all(path, regex, replacement), ide_lint(path), ide_build(directory, command).
+4. Headless IDE Tools: ide_get_symbols(path), ide_find_references(symbol_name, target_dir), ide_get_context(path, line, window), ide_apply_diff(path, diff), ide_replace_all(path, regex, replacement), ide_lint(path, auto_fix), ide_build(directory, command).
 5. Tiered Memory & Distillation:
-   - retrieve_memory(query, file, memory_id): Recall past observations, mutations, and latent embeddings.
+   - retrieve_memory(query, file, memory_id, branch): Recall past observations, mutations, and latent embeddings (supports branch="subagent_scratchpad" to inspect isolated sub-agent state).
    - compact_context(milestone, reason, decision_path, heuristics): Summarize the "why" (heuristics and decisions) and distill warm context into cold LoRA weight updates. Call this when completing a task phase or when context grows!
-   - delegate_subagent(task, instructions, target_files): Delegate a concrete development or inspection sub-goal to the Senior Developer worker.
+   - delegate_subagent(task, instructions, target_files): Delegate a concrete development or inspection sub-goal to the Senior Developer worker (automatically injects active architectural invariants and isolates intermediate state in "subagent_scratchpad").
    - switch_memory_branch(branch_name): Switch or create a project/task memory branch to isolate task-specific weights while retaining global heuristics.
 
 Workflow Instructions:
@@ -27,111 +28,10 @@ Workflow Instructions:
 - When a task or milestone is completed, invoke compact_context to distill your learnings into weight updates for subsequent turns.`;
 
 /**
- * Extract tool calls from OpenAI response or fallback inline JSON
+ * Extract tool calls from OpenAI response or model-specific inline formats
  */
 function extractToolCalls(message) {
-  // 1. Native OpenAI tool_calls
-  if (message.tool_calls && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-    return message.tool_calls.map(tc => {
-      let parsedArgs = {};
-      try {
-        parsedArgs = typeof tc.function.arguments === 'string'
-          ? JSON.parse(tc.function.arguments)
-          : (tc.function.arguments || {});
-      } catch {
-        parsedArgs = { raw: tc.function.arguments };
-      }
-      return {
-        id: tc.id || `call_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-        name: tc.function.name,
-        arguments: parsedArgs
-      };
-    });
-  }
-
-  // 2. Fallback: Check if message.content contains an inline JSON tool call
-  const content = message.content || '';
-  if (content.includes('{') && content.includes('}')) {
-    // Look for {"name": "...", "arguments": {...}} or {"action": "...", "action_input": {...}}
-    const toolNames = [
-      'list_dir', 'view_file', 'grep_search', 'replace_file_content', 'write_file', 'run_command', 'generate_image',
-      'ide_get_structure', 'ide_get_symbols', 'ide_find_references', 'ide_get_context', 'ide_apply_diff', 'ide_replace_all', 'ide_lint', 'ide_build',
-      'retrieve_memory', 'compact_context', 'delegate_subagent', 'switch_memory_branch'
-    ];
-    for (const toolName of toolNames) {
-      if (content.includes(toolName)) {
-        // Try parsing JSON block
-        const startIdx = content.indexOf('{');
-        const lastIdx = content.lastIndexOf('}');
-        if (startIdx !== -1 && lastIdx > startIdx) {
-          const jsonSub = content.substring(startIdx, lastIdx + 1);
-          try {
-            const parsed = JSON.parse(jsonSub);
-            const name = parsed.name || parsed.action;
-            const args = parsed.arguments || parsed.action_input || parsed.parameters || {};
-            if (toolNames.includes(name)) {
-              return [{
-                id: `inline_${Date.now()}`,
-                name: name,
-                arguments: typeof args === 'object' ? args : { query: String(args) }
-              }];
-            }
-          } catch {
-            // Not valid JSON block, ignore
-          }
-        }
-      }
-    }
-  }
-
-  return [];
-}
-
-/**
- * Extract reasoning / thought process if present
- */
-function extractReasoning(text) {
-  if (!text) return { reasoning: null, cleanedText: '' };
-
-  const thinkMatch = text.match(/<think>([\s\S]*?)<\/think>/i) ||
-                     text.match(/<\|think\|>([\s\S]*?)<turn\|>/i) ||
-                     text.match(/\[THOUGHT\]([\s\S]*?)\[\/THOUGHT\]/i);
-
-  if (thinkMatch) {
-    const reasoning = thinkMatch[1].trim();
-    const cleanedText = text.replace(thinkMatch[0], '').trim();
-    return { reasoning, cleanedText };
-  }
-
-  return { reasoning: null, cleanedText: text };
-}
-
-/**
- * Resilient fetch with exponential backoff retry for llama-server
- */
-async function fetchWithRetry(url, options, maxRetries = 2, delayMs = 1200) {
-  let lastError;
-  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-    try {
-      const response = await fetch(url, options);
-      if (response.ok) return response;
-
-      const errText = await response.text().catch(() => '');
-      if (attempt <= maxRetries && (response.status === 503 || response.status === 502 || response.status === 500)) {
-        console.warn(`⚠️ [Attempt ${attempt}] llama-server status ${response.status}. Retrying in ${delayMs * attempt}ms...`);
-        await new Promise(r => setTimeout(r, delayMs * attempt));
-        continue;
-      }
-      throw new Error(`llama-server returned status ${response.status}: ${errText}`);
-    } catch (err) {
-      lastError = err;
-      if (attempt <= maxRetries) {
-        console.warn(`⚠️ [Attempt ${attempt}] Failed to reach llama-server: ${err.message}. Retrying in ${delayMs * attempt}ms...`);
-        await new Promise(r => setTimeout(r, delayMs * attempt));
-      }
-    }
-  }
-  throw lastError;
+  return extractUniversalToolCalls(message);
 }
 
 /**
@@ -156,9 +56,10 @@ function formatToolResultForConversation(toolName, result, memId) {
 /**
  * Main Agent Execution Loop
  */
-export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 }) {
-  // Ensure model is ready
+export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = Infinity, signal = null }) {
+  // Ensure model is ready and sync universal memory profile
   await modelManager.start();
+  memoryManager.setActiveModel(modelManager.getStatus());
 
   // Prepare dynamic context: Working Memory Journal + Compaction Handover + Action Chains
   const journalMd = memoryManager.getJournalMarkdown();
@@ -207,6 +108,17 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
   let turnCheckpoint = null;
 
   while (currentStep < maxSteps) {
+    if (signal?.aborted) {
+      finalAssistantMessage = {
+        role: 'assistant',
+        content: '⏹️ Generation stopped by user.',
+        reasoning_content: null,
+        tool_executions: executedTools,
+        stopped: true
+      };
+      break;
+    }
+
     currentStep++;
 
     const requestPayload = {
@@ -222,9 +134,20 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
       response = await fetchWithRetry(`${modelManager.apiUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestPayload)
+        body: JSON.stringify(requestPayload),
+        signal
       });
     } catch (err) {
+      if (err.name === 'AbortError' || signal?.aborted) {
+        finalAssistantMessage = {
+          role: 'assistant',
+          content: '⏹️ Generation stopped by user.',
+          reasoning_content: null,
+          tool_executions: executedTools,
+          stopped: true
+        };
+        break;
+      }
       throw new Error(`Failed to contact llama-server at ${modelManager.apiUrl}: ${err.message}`);
     }
 
@@ -270,6 +193,17 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
 
     // Execute each tool
     for (const toolCall of toolCalls) {
+      if (signal?.aborted) {
+        finalAssistantMessage = {
+          role: 'assistant',
+          content: '⏹️ Generation stopped by user.',
+          reasoning_content: null,
+          tool_executions: executedTools,
+          stopped: true
+        };
+        break;
+      }
+
       const startTime = Date.now();
       let result;
       try {
@@ -280,19 +214,22 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
       const durationMs = Date.now() - startTime;
 
       // Record into working memory (live mutation or observation) with 1280-dim trainable embedding
+      // Note: delegate_subagent already distills its isolated scratchpad into architect memory
       let recordedMem = null;
-      try {
-        recordedMem = await memoryManager.recordToolResult(toolCall.name, toolCall.arguments, result);
-      } catch (memErr) {
-        console.warn('⚠️ Non-fatal working memory recording warning:', memErr.message);
+      if (toolCall.name !== 'delegate_subagent') {
+        try {
+          recordedMem = await memoryManager.recordToolResult(toolCall.name, toolCall.arguments, result);
+        } catch (memErr) {
+          console.warn('⚠️ Non-fatal working memory recording warning:', memErr.message);
+        }
       }
 
       // Smart summarization for conversation context (prevents context blowout while preserving raw in memory)
       const contextString = formatToolResultForConversation(toolCall.name, result, recordedMem?.id);
 
       // Record in ActionChainTracker for workflow transition training
-      const isSuccess = !result?.error;
-      const resultSummary = isSuccess ? (result?.message || 'Success') : `Error: ${result.error}`;
+      const isSuccess = !result?.error && result?.success !== false;
+      const resultSummary = isSuccess ? (result?.message || 'Success') : `Error: ${result.error || 'Check failed'}`;
       compactionManager.actionChainTracker.recordAction(
         toolCall.name,
         toolCall.arguments,
@@ -304,7 +241,7 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
         step: currentStep,
         name: toolCall.name,
         arguments: toolCall.arguments,
-        resultSummary: result.error ? `Error: ${result.error}` : (result.success ? 'Success' : 'Completed'),
+        resultSummary: result.error ? `Error: ${result.error}` : (result.success === false ? 'Failed' : (result.success ? 'Success' : 'Completed')),
         durationMs,
         result: result
       });
@@ -317,20 +254,40 @@ export async function runAgentLoop({ messages, temperature = 0.2, maxSteps = 30 
         content: contextString
       });
 
-      // Check if tool established a context checkpoint
+      // Self-Correction Loop prompt if ide_lint or ide_build reported errors
+      if ((toolCall.name === 'ide_lint' || toolCall.name === 'ide_build') && result?.selfCorrectionRequired) {
+        const ctxList = result.selfCorrectionContext || [];
+        const ctxNote = ctxList.map(c =>
+          `• ${c.file}:${c.line} — ${c.error}\n${c.surroundingCode || ''}\nAction: ${c.actionRequired}`
+        ).join('\n\n');
+        conversation.push({
+          role: 'user',
+          content: `[🔄 SELF-CORRECTION LOOP TRIGGERED by ${toolCall.name}]\n${ctxNote || 'Please inspect the compiler/lint errors above, apply a fix, and re-verify.'}`
+        });
+      }
+
+      // Check if tool established a context checkpoint (Smart Compaction + Cold LoRA Adapter Reload)
       if (toolCall.name === 'compact_context' && result?.checkpoint) {
         turnCheckpoint = result.checkpoint;
-        console.log(`📍 [Mid-Turn Checkpoint] Sealed context into checkpoint "${turnCheckpoint.id}".`);
+        console.log(`🧊 [Cold LoRA Reload] Cleared all hot/warm context and reloaded model with Cold LoRA Adapter ("${turnCheckpoint.branch}", ${turnCheckpoint.coldEmbeddingsCount || 0} embeddings).`);
 
-        // Mid-turn pruning: keep system prompt and insert checkpoint anchor so subsequent steps are lightweight
-        const sysMsg = conversation[0];
+        // Rebuild system prompt strictly from the Cold LoRA Adapter embeddings
+        const freshColdJournal = memoryManager.getJournalMarkdown();
+        const freshHandover = compactionManager.generateHandoverMarkdown();
+        const freshSystemPrompt = [SYSTEM_PROMPT, freshColdJournal, freshHandover].filter(Boolean).join('\n');
+
         const anchorMsg = {
           role: 'assistant',
-          content: `📍 [Context Checkpoint: ${turnCheckpoint.id}]\n• Milestone: ${turnCheckpoint.milestone}\n• Decisions: ${turnCheckpoint.decisionPath}\n• Heuristics: ${(turnCheckpoint.heuristics || []).join('; ')}\n[Prior conversation steps compacted. Continuing turn from checkpoint.]`
+          content: `❄️ [Context Checkpoint: ${turnCheckpoint.id} — Cold LoRA Adapter Reload]\n• Branch: ${turnCheckpoint.branch} (${turnCheckpoint.coldEmbeddingsCount || 0} Cold LoRA 1280-dim embeddings loaded)\n• Milestone: ${turnCheckpoint.milestone}\n• Decisions: ${turnCheckpoint.decisionPath}\n• Heuristics: ${(turnCheckpoint.heuristics || []).join('; ')}\n[All prior hot/warm context cleared and model reloaded. Continuing strictly from Cold LoRA Adapter embeddings.]`,
+          is_checkpoint: true
         };
         conversation.length = 0;
-        conversation.push(sysMsg, anchorMsg);
+        conversation.push({ role: 'system', content: freshSystemPrompt }, anchorMsg);
       }
+    }
+
+    if (finalAssistantMessage?.stopped) {
+      break;
     }
   }
 

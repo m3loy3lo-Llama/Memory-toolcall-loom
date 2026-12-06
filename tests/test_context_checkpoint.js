@@ -1,6 +1,7 @@
 import { CompactionManager } from '../distillationEngine.js';
 import { executeTool } from '../tools.js';
 import { memoryManager } from '../memoryManager.js';
+import { modelManager } from '../modelManager.js';
 import path from 'path';
 import fs from 'fs/promises';
 
@@ -119,6 +120,32 @@ async function runCheckpointTests() {
     assert(effectiveActiveMessages.length === 4, `Server guard pruned prior 2 messages, feeding ${effectiveActiveMessages.length} messages forward`);
     assert(effectiveActiveMessages[0].is_checkpoint === true, 'First message in sliced active context is the checkpoint anchor');
     assert(!effectiveActiveMessages.some(m => m.content.includes('Old raw turn')), 'No pre-checkpoint turns exist in sliced active messages');
+
+    // 5. Full Context Clear & Model Reload with Cold LoRA Adapter Embeddings
+    console.log('\n❄️ Test 5: Full Context Clear & Model Reload with Cold LoRA Adapter Embeddings');
+    await memoryManager.recordToolResult('replace_file_content', { path: 'engine.js', target: 'old', replacement: 'new' }, { success: true });
+    await memoryManager.recordToolResult('grep_search', { query: ' ColdWeightAdapter ' }, { matchCount: 3, results: 'distillationEngine.js:31' });
+    assert(memoryManager.mutations.length > 0 && memoryManager.observations.length > 0, 'Pre-compaction hot memory has live mutations and observations');
+
+    const coldReloadCompaction = await compactionMgr.compactContext({
+      reason: 'Session boundary reset',
+      milestone: 'Completed engine refactor and distilled to Cold LoRA',
+      decisionPath: 'Carry task continuity strictly via Cold LoRA 1280-dim embeddings.',
+      heuristics: ['Hydrate fresh model sessions exclusively from Cold LoRA Adapter embeddings.'],
+      memoryManager
+    });
+
+    assert(coldReloadCompaction.clearedAllContext === true, 'Compaction flagged clearedAllContext = true');
+    assert(coldReloadCompaction.modelReloaded === true, 'Compaction triggered model reload with Cold LoRA Adapter');
+    assert(memoryManager.mutations.length === 0 && memoryManager.observations.length === 0, 'All hot mutations and observations were wiped clean');
+    assert(memoryManager.coldAdapterEmbeddings.length > 0, `MemoryManager hydrated with ${memoryManager.coldAdapterEmbeddings.length} Cold LoRA 1280-dim embeddings`);
+    assert(modelManager.getStatus().coldAdapter?.branchName === 'checkpoint_test_branch', 'ModelManager bound to active Cold LoRA Adapter branch');
+
+    const postCompactJournal = memoryManager.getJournalMarkdown();
+    assert(postCompactJournal.includes('Hydrated Cold LoRA Adapter Embeddings'), 'System prompt journal injects strictly Cold LoRA Adapter embeddings');
+
+    const recalledFromCold = memoryManager.retrieveMemory({ query: 'engine refactor Cold LoRA' });
+    assert(recalledFromCold.results.length > 0 && recalledFromCold.results[0].type === 'cold_lora_embedding', 'retrieve_memory recalls task context directly from Cold LoRA Adapter embeddings');
 
     // Cleanup
     await fs.rm(path.resolve('./trajectories/branches/adapter_checkpoint_test_branch.json'), { force: true }).catch(() => {});

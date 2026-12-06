@@ -37,11 +37,22 @@ def load_pipeline(forced_device=None):
     device, torch_dtype = get_torch_device_and_dtype(forced_device)
     try:
         print("⏳ Local Diffusion: Loading SD-Turbo model (this might take a few seconds, or minutes on first run)...", flush=True)
-        pipeline = AutoPipelineForText2Image.from_pretrained(
-            "stabilityai/sd-turbo",
-            torch_dtype=torch_dtype,
-            variant="fp16" if torch_dtype == torch.float16 else None
-        )
+        kwargs = {
+            "variant": "fp16" if torch_dtype == torch.float16 else None
+        }
+        # diffusers >= 0.40 prefers dtype, older diffusers uses torch_dtype
+        try:
+            pipeline = AutoPipelineForText2Image.from_pretrained(
+                "stabilityai/sd-turbo",
+                dtype=torch_dtype,
+                **kwargs
+            )
+        except TypeError:
+            pipeline = AutoPipelineForText2Image.from_pretrained(
+                "stabilityai/sd-turbo",
+                torch_dtype=torch_dtype,
+                **kwargs
+            )
         pipeline.to(device)
         print("✅ Local Diffusion: Model loaded successfully!", flush=True)
         return pipeline

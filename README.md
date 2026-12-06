@@ -11,22 +11,24 @@ This system provides **standard native tool calling** over a direct execution ha
 - **Foundational Engine**: `llama-server` (built for Apple Silicon / Metal & CUDA with `-ngl 99`, `--flash-attn auto`, and automatic multimodal `mmproj` detection).
 - **Hierarchical Agent Architecture**:
   - **Lead Architect (`agent.js`)**: High-level reasoning, architectural strategy, heuristic evaluation, context compaction, and sub-agent coordination.
-  - **Senior Developer (`subAgent.js`)**: Delegated worker agent (`delegate_subagent`) focused on surgical code navigation, symbol inspection, atomic diffs, and build verification.
+  - **Senior Developer (`subAgent.js`)**: Delegated worker agent (`delegate_subagent`) with **Automated Heuristic Injection**, an isolated **Sub-Agent Scratchpad (`subagent_scratchpad`)** memory branch, and an autonomous **Self-Correction Loop** for `ide_lint` and `ide_build`.
 - **Tiered Memory & Cold LoRA Distillation (`memoryManager.js`, `distillationEngine.js`)**:
   - **Hot Tier**: Active working memory tracking live file mutations and tool observations with 1280-dim semantic embeddings.
+  - **Sub-Agent Scratchpad (`subagent_scratchpad`)**: Dedicated memory branch that isolates intermediate sub-agent observations and edits from the Lead Architect's high-level memory, distilling only the verified outcome on task completion.
   - **Warm Tier**: Reasoning-centric compactions (`compact_context`) that capture the *why* (heuristics, invariants, decision paths) and establish **Context Checkpoints** to prune prior conversation history.
   - **Cold Tier**: Low-Rank Matrix Adapters (`ColdWeightAdapter`, $d=1280, r=16$) trained online across action transitions (`ActionChainTracker`) and swappable via contextual memory branches (`switch_memory_branch`).
 - **Native Tools (`tools.js`)**:
   - `list_dir(path)`: Fast, filtered directory navigation.
+  - `tree_summary(path, keyword, max_depth)`: Filtered, keyword-based ASCII directory tree navigation that prunes non-matching branches for rapid orientation.
   - `view_file(path, start_line, end_line)`: Line-numbered file inspection with range slicing.
   - `grep_search(query, path, is_regex)`: Fast symbol and pattern matching across project files.
-  - `replace_file_content(path, target, replacement)`: Exact, atomic code replacement.
+  - `replace_file_content(path, target, replacement, start_line, end_line)`: **Context-Aware Search & Replace** (4-stage pipeline: exact/scoped, trailing-whitespace normalized, indentation-agnostic with auto-reindentation, and fuzzy context-anchor matching).
   - `write_file(path, content, overwrite)`: Safe file creation and updates.
   - `run_command(command)`: Sandboxed shell execution with stdout/stderr capture.
   - `generate_image(prompt, filename)`: On-demand visual generation with local SD-Turbo diffuser (`local_diffusion.py`).
-  - `retrieve_memory`, `compact_context`, `delegate_subagent`, `switch_memory_branch`: Memory recall, checkpointing, and hierarchical delegation.
-- **Headless IDE (`headless_ide/`)**: Semantic symbol extraction (`ide_get_symbols`), cross-project reference tracing (`ide_find_references`), context windows (`ide_get_context`), atomic unified diffs (`ide_apply_diff`, `ide_replace_all`), syntax linting (`ide_lint`), and build execution (`ide_build`).
-- **Hot-Swapping**: Switch `.gguf` models on the fly through the Web UI dropdown or via `POST /api/models/switch`.
+  - `retrieve_memory`, `compact_context`, `delegate_subagent`, `switch_memory_branch`: Memory recall (including `branch="subagent_scratchpad"`), checkpointing, and hierarchical delegation.
+- **Headless IDE (`headless_ide/`)**: Semantic symbol extraction (`ide_get_symbols`), cross-project reference tracing (`ide_find_references`), context windows (`ide_get_context`), atomic unified diffs (`ide_apply_diff`, `ide_replace_all`), syntax linting (`ide_lint` with minor syntax auto-fixing & self-correction context), and build execution (`ide_build`).
+- **Hot-Swapping & Live Stop Control**: Switch `.gguf` models on the fly (`POST /api/models/switch`) and halt active multi-turn generation at any point via the UI **Stop button** (`POST /api/chat/stop`).
 - **Frontend UI (`public/`)**: Responsive, dark-mode Sanctuary interface with live tool-activity cards, context checkpoint indicators, tiered memory inspector, and model selector.
 
 ---
@@ -70,10 +72,12 @@ huggingface-cli download google/gemma-4-12b-it-qat-q4_0-gguf \
 
 ### 4. Optional Dependencies
 - **Local Image Generation (`generate_image` tool via `local_diffusion.py`)**:
-  - Python 3.9+ with `torch`, `diffusers`, `transformers`, and `accelerate` (uses `stabilityai/sd-turbo` on MPS/CUDA/CPU):
+  - Python (3.9 to 3.14 recommended) with `torch`, `torchvision`, `diffusers`, `transformers`, `accelerate`, and `safetensors` (uses `stabilityai/sd-turbo` on Apple Silicon MPS, CUDA, or CPU):
     ```bash
-    pip install torch diffusers transformers accelerate
+    python3 -m venv .venv
+    .venv/bin/pip install torch torchvision diffusers transformers accelerate safetensors
     ```
+    *Note: `.venv` in the project root is automatically detected. Alternatively, set the `DIFFUSION_PYTHON_PATH` environment variable.*
 - **C/C++ Linting & Formatting (`ide_lint` / `format` in Headless IDE)**:
   - `clang` and `clang-format` (included with Xcode Command Line Tools on macOS via `xcode-select --install`).
 
